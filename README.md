@@ -1,0 +1,128 @@
+# ishcode
+
+A tiny terminal coding agent built for **[iSH](https://ishell.app)** (Linux shell on iPhone), but it runs anywhere Node 18+ does.
+
+- **One file, zero dependencies.** No `npm install` on the phone; download `ishcode.mjs` and run it.
+- **Works on iSH's limits.** i686 emulation, limited syscalls, slow disk. It uses plain `node:https` (no `fetch`, no native modules, no `node:sqlite`).
+- **Real agent loop.** Streaming responses, tool calls, auto-compaction, sessions.
+- **Any model on [OpenRouter](https://openrouter.ai)** (or any OpenAI-compatible endpoint).
+- **Clean TUI.** Purple-bar panels, collapsed tool lines, inline diffs, a status line with context usage. Plain ANSI, no TUI library.
+
+```
+┃ add a --verbose flag to cli.js
+ ▸ read cli.js
+ ▸ edit cli.js
+   edited cli.js (1 replacement)
+      12 - const opts = parse(argv);
+      12 + const opts = parse(argv, { verbose: true });
+
+ Done. Added `--verbose` and passed it through.
+
+ Build · deepseek-chat-v3.1:free · 5.5s · 95 tok/s
+```
+
+## Install
+
+You need Node 18 or newer (`node -v`). On iSH, the default Alpine may ship an older Node. If so, use a newer Alpine chroot.
+
+```sh
+wget https://raw.githubusercontent.com/xenxaarn/ishcode/main/dist/ishcode.mjs
+node ishcode.mjs
+```
+
+On first run it asks for your OpenRouter API key (get one at <https://openrouter.ai/keys>). Or set it via the environment:
+
+```sh
+export OPENROUTER_API_KEY=sk-or-...
+```
+
+Optional alias: `alias ishcode='node ~/ishcode.mjs'`
+
+One-shot mode: `node ishcode.mjs "explain what this repo does"`
+
+## Usage
+
+Type a message. Use `@path/to/file` to attach a file's contents. Paste multi-line text freely (pasted lines are sent as one message). `Ctrl-C` interrupts a running turn; press it twice at an empty prompt to quit.
+
+| Command | What it does |
+|---|---|
+| `/model <id>` | Set the model (e.g. `deepseek/deepseek-chat-v3.1:free`) |
+| `/models [filter\|free]` | List OpenRouter models with context sizes |
+| `/key <key>` | Save your API key |
+| `/effort low\|medium\|high\|off` | Reasoning effort for models that support it |
+| `/perm` | Toggle auto-accept / ask-before-run |
+| `/compact` | Summarize older context now (also automatic at 80%) |
+| `/undo` | Revert the last file write or edit |
+| `/init` | Have the agent generate an `AGENTS.md` for the project |
+| `/new` | Start a new session |
+| `/resume [n]` | List or load recent sessions |
+| `!cmd` | Run a shell command yourself (not sent to the model) |
+| `/exit` | Quit |
+
+### Tools the model can use
+
+`bash`, `read`, `write`, `edit` (exact-match replace), `glob`, `grep`, `webfetch`.
+
+### Project instructions
+
+If `AGENTS.md` (or `CLAUDE.md`) exists in the working directory, it is added to the system prompt.
+
+## Configuration
+
+`~/.config/ishcode/config.json` (created with mode 0600):
+
+```json
+{
+  "apiKey": "sk-or-...",
+  "baseURL": "https://openrouter.ai/api/v1",
+  "model": "deepseek/deepseek-chat-v3.1:free",
+  "effort": "",
+  "permission": "auto",
+  "compactAt": 0.8
+}
+```
+
+Environment overrides: `OPENROUTER_API_KEY`, `ISHCODE_BASE` (any OpenAI-compatible base URL). Sessions are stored in `~/.local/share/ishcode/sessions/`.
+
+## Security
+
+**By default, `ishcode` runs the commands the model asks for without confirmation** (`permission: auto`). It can read, write, and delete anything your user can. Use `/perm` to switch to ask mode, and don't point it at directories you can't afford to lose. Your API key is stored in plain text in the config file.
+
+## Development
+
+Source is modular in `src/`; the shipped file is a bundle.
+
+```
+src/
+  main.mjs      UI loop, commands, input handling
+  agent.mjs     turn loop, streaming, compaction
+  api.mjs       OpenAI-compatible streaming client, model list
+  tools.mjs     tool implementations, diffs, undo, @mentions
+  term.mjs      ANSI helpers, panels, markdown-lite, spinner
+  session.mjs   JSON sessions
+  config.mjs    config + shared state
+```
+
+```sh
+npm install
+npm run build     # -> dist/ishcode.mjs
+```
+
+The runtime has no dependencies; esbuild is only used to bundle.
+
+## Roadmap
+
+- Session tabs and a command palette
+- MCP client
+- Native Anthropic adapter
+- Expandable tool output
+
+## Changelog
+
+- **0.3.0**: inline diffs, `/undo`, `@file` mentions, `/init`, persistent input history, multi-line paste.
+- **0.2.0**: modular source + bundle, context meter, auto-compaction, `/models`, `!cmd`, `webfetch`.
+- **0.1.0**: first working agent loop with the six core tools.
+
+## License
+
+[MIT](LICENSE)

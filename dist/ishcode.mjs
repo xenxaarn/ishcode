@@ -1,0 +1,883 @@
+#!/usr/bin/env node
+
+// src/main.mjs
+import fs5 from "node:fs";
+import path4 from "node:path";
+import readline from "node:readline";
+
+// src/config.mjs
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+var VERSION = "0.3.0";
+var HOME = os.homedir();
+var CFG_DIR = path.join(HOME, ".config", "ishcode");
+var CFG_FILE = path.join(CFG_DIR, "config.json");
+var SESS_DIR = path.join(HOME, ".local", "share", "ishcode", "sessions");
+var HIST_FILE = path.join(HOME, ".local", "share", "ishcode", "history");
+var DEFAULTS = { apiKey: "", baseURL: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat-v3.1:free", effort: "", permission: "auto", compactAt: 0.8 };
+var fileCfg = {};
+try {
+  fileCfg = JSON.parse(fs.readFileSync(CFG_FILE, "utf8"));
+} catch {
+}
+var cfg = { ...DEFAULTS, ...fileCfg };
+if (process.env.OPENROUTER_API_KEY) cfg.apiKey = process.env.OPENROUTER_API_KEY;
+if (process.env.ISHCODE_BASE) cfg.baseURL = process.env.ISHCODE_BASE;
+function persist(k, v) {
+  cfg[k] = v;
+  fileCfg[k] = v;
+  fs.mkdirSync(CFG_DIR, { recursive: true });
+  fs.writeFileSync(CFG_FILE, JSON.stringify(fileCfg, null, 2), { mode: 384 });
+}
+var state = { session: null, rl: null, lastCtx: 0, ctxMax: 0 };
+
+// src/term.mjs
+var out = (s) => process.stdout.write(s);
+var cols = () => process.stdout.columns || 80;
+var col = (n) => (s) => `\x1B[38;5;${n}m${s}\x1B[0m`;
+var purple = col(105);
+var green = col(114);
+var amber = col(214);
+var dim = col(244);
+var red = col(203);
+var cyan = col(80);
+var bold = (s) => `\x1B[1m${s}\x1B[22m`;
+var BG = "\x1B[48;5;235m";
+var RST = "\x1B[0m";
+var fmtK = (n) => n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : String(n);
+function panel(text) {
+  const inner = Math.max(10, cols() - 3);
+  const rows = [];
+  for (const raw of text.split("\n")) {
+    let s = raw;
+    do {
+      rows.push(s.slice(0, inner));
+      s = s.slice(inner);
+    } while (s.length);
+  }
+  const row = (t) => out(`\x1B[38;5;105m\u2503${BG} ${t.padEnd(inner)}${RST}
+`);
+  out("\n");
+  row("");
+  rows.forEach(row);
+  row("");
+}
+var fence = false;
+var resetFence = () => {
+  fence = false;
+};
+var inline = (s) => s.replace(/`([^`]+)`/g, (_, x) => green(x)).replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x)));
+function mdLine(line) {
+  if (/^\s*```/.test(line)) {
+    fence = !fence;
+    return dim("  " + line.trim());
+  }
+  if (fence) return cyan("  " + line);
+  let m;
+  if (m = line.match(/^#{1,6}\s+(.*)$/)) return " " + bold(amber(m[1]));
+  if (m = line.match(/^(\s*)[-*]\s+(.*)$/)) return " " + m[1] + green("-") + " " + inline(m[2]);
+  if (m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/)) return " " + m[1] + amber(m[2] + ".") + " " + inline(m[3]);
+  return " " + inline(line);
+}
+var spin = null;
+function spinStart(label = "thinking") {
+  if (!process.stdout.isTTY || spin) return;
+  let i = 0;
+  const f = "\u280B\u2819\u2839\u2838\u283C\u2834\u2826\u2827\u2807\u280F";
+  const t0 = Date.now();
+  spin = setInterval(() => out(`\r\x1B[2K ${purple(f[i++ % 10])} ${dim(label + " " + Math.floor((Date.now() - t0) / 1e3) + "s")}`), 100);
+}
+function spinStop() {
+  if (!spin) return;
+  clearInterval(spin);
+  spin = null;
+  out("\r\x1B[2K");
+}
+
+// src/api.mjs
+import http from "node:http";
+import https from "node:https";
+function chatStream(body, signal, onChunk) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(cfg.baseURL.replace(/\/$/, "") + "/chat/completions");
+    const lib = u.protocol === "http:" ? http : https;
+    const data = JSON.stringify(body);
+    const req = lib.request({
+      hostname: u.hostname,
+      port: u.port || (u.protocol === "http:" ? 80 : 443),
+      path: u.pathname + u.search,
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data), Authorization: "Bearer " + cfg.apiKey, "HTTP-Referer": "https://github.com/ishcode", "X-Title": "ishcode" }
+    }, (res) => {
+      if (res.statusCode >= 400) {
+        let b = "";
+        res.on("data", (d) => b += d);
+        res.on("end", () => reject(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
+        return;
+      }
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (d) => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (!line.startsWith("data:")) continue;
+          const p = line.slice(5).trim();
+          if (p === "[DONE]") continue;
+          let j;
+          try {
+            j = JSON.parse(p);
+          } catch {
+            continue;
+          }
+          try {
+            onChunk(j);
+          } catch (e) {
+            req.destroy();
+            reject(e);
+            return;
+          }
+        }
+      });
+      res.on("end", resolve);
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    if (signal) signal.addEventListener("abort", () => {
+      req.destroy();
+      reject(new Error("aborted"));
+    }, { once: true });
+    req.write(data);
+    req.end();
+  });
+}
+var modelsCache = null;
+function getModels() {
+  if (modelsCache) return Promise.resolve(modelsCache);
+  return new Promise((resolve, reject) => {
+    const u = new URL(cfg.baseURL.replace(/\/$/, "") + "/models");
+    const lib = u.protocol === "http:" ? http : https;
+    const req = lib.get(u, { headers: { Authorization: "Bearer " + cfg.apiKey } }, (res) => {
+      let b = "";
+      res.setEncoding("utf8");
+      res.on("data", (d) => b += d);
+      res.on("end", () => {
+        try {
+          modelsCache = JSON.parse(b).data || [];
+          resolve(modelsCache);
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+    req.on("error", reject);
+    req.setTimeout(15e3, () => req.destroy(new Error("timeout")));
+  });
+}
+async function ctxLenFor(model) {
+  try {
+    const m = (await getModels()).find((x) => x.id === model);
+    return m && m.context_length || 0;
+  } catch {
+    return 0;
+  }
+}
+
+// src/session.mjs
+import fs2 from "node:fs";
+import path2 from "node:path";
+function newSession() {
+  return { id: Date.now().toString(36), cwd: process.cwd(), title: "", messages: [] };
+}
+function saveSession() {
+  const s = state.session;
+  if (!s || !s.messages.length) return;
+  try {
+    fs2.mkdirSync(SESS_DIR, { recursive: true });
+    fs2.writeFileSync(path2.join(SESS_DIR, s.id + ".json"), JSON.stringify(s));
+  } catch {
+  }
+}
+function listSessions() {
+  try {
+    return fs2.readdirSync(SESS_DIR).filter((f) => f.endsWith(".json")).map((f) => ({ f, t: fs2.statSync(path2.join(SESS_DIR, f)).mtimeMs })).sort((a, b) => b.t - a.t).slice(0, 10).map((x) => JSON.parse(fs2.readFileSync(path2.join(SESS_DIR, x.f), "utf8")));
+  } catch {
+    return [];
+  }
+}
+
+// src/agent.mjs
+import fs4 from "node:fs";
+
+// src/tools.mjs
+import fs3 from "node:fs";
+import path3 from "node:path";
+import http2 from "node:http";
+import https2 from "node:https";
+import { spawn } from "node:child_process";
+var P = (p) => path3.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
+var cap = (s, n = 2e4) => s.length > n ? s.slice(0, n / 2) + "\n...[truncated]...\n" + s.slice(-n / 2) : s;
+var undoStack = [];
+function snap(f) {
+  const ex = fs3.existsSync(f);
+  undoStack.push({ f, existed: ex, content: ex ? fs3.readFileSync(f, "utf8") : null });
+  if (undoStack.length > 50) undoStack.shift();
+}
+function undo() {
+  const s = undoStack.pop();
+  if (!s) return null;
+  if (s.existed) fs3.writeFileSync(s.f, s.content);
+  else {
+    try {
+      fs3.unlinkSync(s.f);
+    } catch {
+    }
+  }
+  return path3.relative(process.cwd(), s.f) || s.f;
+}
+function lineDiff(a, b) {
+  const A = a.split("\n"), B = b.split("\n");
+  let i = 0;
+  while (i < A.length && i < B.length && A[i] === B[i]) i++;
+  let j = 0;
+  while (j < A.length - i && j < B.length - i && A[A.length - 1 - j] === B[B.length - 1 - j]) j++;
+  return { del: A.slice(i, A.length - j), add: B.slice(i, B.length - j), at: i + 1 };
+}
+function expandMentions(text) {
+  const att = [];
+  let extra = "";
+  const seen = /* @__PURE__ */ new Set();
+  for (const m of text.matchAll(/(?:^|\s)@([\w.\/~-]+)/g)) {
+    const p = P(m[1]);
+    if (seen.has(p)) continue;
+    seen.add(p);
+    try {
+      const st = fs3.statSync(p);
+      if (st.isFile() && st.size < 1e5) {
+        const c = fs3.readFileSync(p, "utf8");
+        att.push(`${m[1]} (${c.split("\n").length} lines)`);
+        extra += `
+
+<file path="${m[1]}">
+${c}
+</file>`;
+      }
+    } catch {
+    }
+  }
+  return { text: text + extra, attached: att };
+}
+var fn = (name, description, properties, required) => ({ type: "function", function: { name, description, parameters: { type: "object", properties, required } } });
+var S = (d) => ({ type: "string", description: d });
+var N = (d) => ({ type: "number", description: d });
+var TOOLS = [
+  fn("bash", "Run a shell command (sh). Returns combined stdout/stderr.", { command: S("command"), timeout: N("seconds, default 120") }, ["command"]),
+  fn("read", "Read a file with line numbers, or list a directory.", { path: S("file or dir"), offset: N("start line (1-based)"), limit: N("max lines, default 2000") }, ["path"]),
+  fn("write", "Create or overwrite a file.", { path: S("file"), content: S("full content") }, ["path", "content"]),
+  fn("edit", "Replace exact text in a file. old_string must match exactly once unless replace_all.", { path: S("file"), old_string: S("text to find"), new_string: S("replacement"), replace_all: { type: "boolean" } }, ["path", "old_string", "new_string"]),
+  fn("glob", "Find files by glob pattern like src/**/*.js.", { pattern: S("glob"), path: S("root dir, default cwd") }, ["pattern"]),
+  fn("grep", "Search file contents with an extended regex.", { pattern: S("regex"), path: S("dir or file, default ."), include: S("filename glob, e.g. *.js") }, ["pattern"]),
+  fn("webfetch", "Fetch a URL and return its text (HTML stripped).", { url: S("http(s) url") }, ["url"])
+];
+function run(cmd, args, signal, timeout = 120) {
+  return new Promise((res) => {
+    const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    let buf = "";
+    const add = (d) => {
+      buf += d;
+      if (buf.length > 2e6) buf = buf.slice(-1e6);
+    };
+    p.stdout.on("data", add);
+    p.stderr.on("data", add);
+    const kill = () => {
+      try {
+        p.kill("SIGKILL");
+      } catch {
+      }
+    };
+    const t = setTimeout(() => {
+      kill();
+      buf += "\n[timeout]";
+    }, timeout * 1e3);
+    signal.addEventListener("abort", kill, { once: true });
+    p.on("error", (e) => {
+      clearTimeout(t);
+      res({ ok: false, text: "Error: " + e.message });
+    });
+    p.on("close", (code) => {
+      clearTimeout(t);
+      res({ ok: code === 0, code, text: cap(buf) });
+    });
+  });
+}
+function globRe(g) {
+  let r = "";
+  for (let i = 0; i < g.length; i++) {
+    const ch = g[i];
+    if (ch === "*") {
+      if (g[i + 1] === "*") {
+        i++;
+        if (g[i + 1] === "/") {
+          i++;
+          r += "(?:.*/)?";
+        } else r += ".*";
+      } else r += "[^/]*";
+    } else if (ch === "?") r += "[^/]";
+    else r += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp("^" + r + "$");
+}
+function walk(root, re, acc, rel = "") {
+  if (acc.length >= 300) return;
+  let ents;
+  try {
+    ents = fs3.readdirSync(path3.join(root, rel), { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of ents) {
+    if (e.name === ".git" || e.name === "node_modules") continue;
+    const r = rel ? rel + "/" + e.name : e.name;
+    if (e.isDirectory()) walk(root, re, acc, r);
+    else if (re.test(r)) acc.push(r);
+  }
+}
+function fetchText(url, depth = 0) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === "http:" ? http2 : https2;
+    const req = lib.get(u, { headers: { "User-Agent": "ishcode/0.2", Accept: "text/html,text/plain,*/*" } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
+        res.resume();
+        resolve(fetchText(new URL(res.headers.location, u).href, depth + 1));
+        return;
+      }
+      let b = "";
+      res.setEncoding("utf8");
+      res.on("data", (d) => {
+        b += d;
+        if (b.length > 2e6) req.destroy();
+      });
+      res.on("end", () => resolve({ status: res.statusCode, body: b }));
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    req.setTimeout(2e4, () => req.destroy(new Error("timeout")));
+  });
+}
+var htmlText = (b) => /<html|<body|<!doctype/i.test(b) ? b.replace(/<(script|style)[\s\S]*?<\/\1>/gi, "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim() : b;
+async function execTool(name, a, signal) {
+  try {
+    switch (name) {
+      case "bash": {
+        const r = await run("sh", ["-c", a.command], signal, a.timeout || 120);
+        return { ok: r.ok, text: r.text + (r.code ? `
+[exit ${r.code}]` : "") };
+      }
+      case "read": {
+        const f = P(a.path);
+        if (fs3.statSync(f).isDirectory()) return { ok: true, text: fs3.readdirSync(f, { withFileTypes: true }).map((e) => e.name + (e.isDirectory() ? "/" : "")).join("\n") };
+        const off = Math.max(1, a.offset || 1), lim = a.limit || 2e3;
+        const lines = fs3.readFileSync(f, "utf8").split("\n").slice(off - 1, off - 1 + lim);
+        return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}	${l}`).join("\n"), 3e4) };
+      }
+      case "write": {
+        const f = P(a.path);
+        const had = fs3.existsSync(f);
+        const old = had ? fs3.readFileSync(f, "utf8") : "";
+        snap(f);
+        fs3.mkdirSync(path3.dirname(f), { recursive: true });
+        fs3.writeFileSync(f, a.content);
+        return { ok: true, text: `wrote ${a.content.length} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split("\n"), at: 1, isNew: true } };
+      }
+      case "edit": {
+        const f = P(a.path);
+        const t = fs3.readFileSync(f, "utf8");
+        const n = a.old_string ? t.split(a.old_string).length - 1 : 0;
+        if (n === 0) return { ok: false, text: "Error: old_string not found" };
+        if (n > 1 && !a.replace_all) return { ok: false, text: `Error: old_string matches ${n} times; add context or set replace_all` };
+        snap(f);
+        fs3.writeFileSync(f, t.split(a.old_string).join(a.new_string));
+        const d = lineDiff(a.old_string, a.new_string);
+        d.at += t.slice(0, t.indexOf(a.old_string)).split("\n").length - 1;
+        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? "s" : ""})`, diff: d };
+      }
+      case "glob": {
+        const acc = [];
+        walk(P(a.path || "."), globRe(a.pattern), acc);
+        return { ok: true, text: acc.join("\n") || "no matches" };
+      }
+      case "grep": {
+        const args = ["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules"];
+        if (a.include) args.push("--include=" + a.include);
+        args.push("-e", a.pattern, a.path || ".");
+        const r = await run("grep", args, signal, 60);
+        if (r.code === 1) return { ok: true, text: "no matches" };
+        return { ok: r.ok, text: r.text.split("\n").slice(0, 200).join("\n") };
+      }
+      case "webfetch": {
+        const r = await fetchText(a.url);
+        return { ok: r.status < 400, text: cap(`[${r.status}]
+` + htmlText(r.body), 15e3) };
+      }
+      default:
+        return { ok: false, text: "Error: unknown tool " + name };
+    }
+  } catch (e) {
+    return { ok: false, text: "Error: " + e.message };
+  }
+}
+var toolLabel = (n, a) => ({ bash: a.command, read: a.path, write: a.path, edit: a.path, glob: a.pattern, grep: a.pattern + (a.path ? " " + a.path : ""), webfetch: a.url })[n] || "";
+
+// src/agent.mjs
+var ask = (q) => new Promise((r) => state.rl.question(q, r));
+var shortModel = () => cfg.model.split("/").pop();
+function system() {
+  let s = `You are ishcode, a terse terminal coding agent. You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.`;
+  for (const f of ["AGENTS.md", "CLAUDE.md"]) {
+    try {
+      s += `
+
+# ${f}
+` + fs4.readFileSync(f, "utf8").slice(0, 8e3);
+      break;
+    } catch {
+    }
+  }
+  return s;
+}
+function buildMessages() {
+  const m = state.session.messages;
+  const n = m.length;
+  return m.map((x, i) => x.role === "tool" && i < n - 8 && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + "\n...[old output trimmed]" } : x);
+}
+async function compact(signal) {
+  const m = state.session.messages;
+  const users = m.map((x, i) => x.role === "user" ? i : -1).filter((i) => i >= 0);
+  const cut = users.length >= 3 ? users[users.length - 2] : users[users.length - 1];
+  if (cut == null || cut <= 0) return false;
+  const transcript = m.slice(0, cut).map((x) => `[${x.role}] ` + (typeof x.content === "string" ? x.content : "") + (x.tool_calls ? " tool_calls: " + x.tool_calls.map((t) => t.function.name + " " + t.function.arguments).join("; ") : "")).join("\n").slice(-6e4);
+  let summary = "";
+  await chatStream({ model: cfg.model, stream: true, messages: [
+    { role: "system", content: "Summarize this coding-session transcript for your own future context. Keep goals, decisions, files touched, commands run, current state and open TODOs. Dense, under 400 words." },
+    { role: "user", content: transcript }
+  ] }, signal, (j) => {
+    const d = j.choices && j.choices[0] && j.choices[0].delta;
+    if (d && d.content) summary += d.content;
+  });
+  if (!summary.trim()) return false;
+  state.session.messages = [{ role: "user", content: "[Summary of earlier conversation]\n" + summary.trim() }, { role: "assistant", content: "Got it. Continuing." }, ...m.slice(cut)];
+  state.lastCtx = 0;
+  return true;
+}
+async function runTurn(signal) {
+  const t0 = Date.now();
+  resetFence();
+  for (let step = 0; step < 40; step++) {
+    if (state.ctxMax && state.lastCtx > state.ctxMax * cfg.compactAt) {
+      spinStart("compacting");
+      try {
+        if (await compact(signal)) {
+          spinStop();
+          out(` ${dim("context compacted")}
+`);
+        }
+      } catch (e) {
+        if (e.message === "aborted") throw e;
+      }
+      spinStop();
+    }
+    let text = "", pending = "", usage = null, shown = false;
+    const calls = [];
+    const t1 = Date.now();
+    const body = { model: cfg.model, messages: [{ role: "system", content: system() }, ...buildMessages()], tools: TOOLS, stream: true, usage: { include: true } };
+    if (cfg.effort) body.reasoning = { effort: cfg.effort };
+    const first = () => {
+      if (!shown) {
+        spinStop();
+        shown = true;
+        out("\n");
+      }
+    };
+    for (let attempt = 0; ; attempt++) {
+      spinStart();
+      try {
+        await chatStream(body, signal, (j) => {
+          if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+          if (j.usage) usage = j.usage;
+          const d = j.choices && j.choices[0] && j.choices[0].delta;
+          if (!d) return;
+          if (d.content) {
+            first();
+            text += d.content;
+            pending += d.content;
+            let i;
+            while ((i = pending.indexOf("\n")) >= 0) {
+              out(mdLine(pending.slice(0, i)) + "\n");
+              pending = pending.slice(i + 1);
+            }
+          }
+          for (const tc of d.tool_calls || []) {
+            const k = tc.index || 0;
+            const c = calls[k] || (calls[k] = { id: "", name: "", args: "" });
+            if (tc.id) c.id = tc.id;
+            if (tc.function && tc.function.name) c.name += tc.function.name;
+            if (tc.function && tc.function.arguments) c.args += tc.function.arguments;
+          }
+        });
+        break;
+      } catch (e) {
+        spinStop();
+        if (attempt < 2 && !shown && /^HTTP (429|5)/.test(e.message)) {
+          await new Promise((r) => setTimeout(r, 2e3 * (attempt + 1)));
+          continue;
+        }
+        throw e;
+      }
+    }
+    spinStop();
+    if (pending) out(mdLine(pending) + "\n");
+    if (usage && usage.prompt_tokens) state.lastCtx = usage.prompt_tokens;
+    const real = calls.filter(Boolean);
+    if (!real.length) {
+      state.session.messages.push({ role: "assistant", content: text });
+      const dur = (Date.now() - t0) / 1e3, sec = Math.max(0.1, (Date.now() - t1) / 1e3);
+      const toks = usage && usage.completion_tokens ? usage.completion_tokens : Math.round(text.length / 4);
+      out(`
+ ${purple("Build")} ${dim(`\xB7 ${shortModel()} \xB7 ${dur.toFixed(1)}s \xB7 ${Math.round(toks / sec)} tok/s`)}
+`);
+      return;
+    }
+    const msgs = state.session.messages;
+    msgs.push({ role: "assistant", content: text || null, tool_calls: real.map((c, i) => ({ id: c.id || "call_" + step + "_" + i, type: "function", function: { name: c.name, arguments: c.args || "{}" } })) });
+    const ids = msgs[msgs.length - 1].tool_calls.map((t) => t.id);
+    for (let i = 0; i < real.length; i++) {
+      const c = real[i], id = ids[i];
+      if (signal.aborted) {
+        msgs.push({ role: "tool", tool_call_id: id, content: "aborted by user" });
+        continue;
+      }
+      let a = {};
+      try {
+        a = JSON.parse(c.args || "{}");
+      } catch {
+      }
+      out(` ${dim("\u25B8")} ${amber(c.name)} ${dim(toolLabel(c.name, a).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6)))}
+`);
+      let r;
+      if (cfg.permission === "ask" && state.rl && ["bash", "write", "edit"].includes(c.name)) {
+        const ans = (await ask(` ${amber("allow?")} ${dim("[Y/n]")} `)).trim().toLowerCase();
+        if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+      }
+      if (!r) {
+        spinStart("running");
+        r = await execTool(c.name, a, signal);
+        spinStop();
+      }
+      const lines = r.text.split("\n").filter((l) => l.trim());
+      const w = Math.max(10, cols() - 6);
+      for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}
+`);
+      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines`)}
+`);
+      if (r.diff) {
+        const d = r.diff;
+        if (d.isNew) out(`   ${green("+" + d.add.length + " lines")}
+`);
+        else {
+          d.del.slice(0, 8).forEach((l, i2) => out(`   ${red(String(d.at + i2).padStart(4) + " - " + l.slice(0, w - 8))}
+`));
+          if (d.del.length > 8) out(`   ${dim("... +" + (d.del.length - 8) + " removed")}
+`);
+          d.add.slice(0, 8).forEach((l, i2) => out(`   ${green(String(d.at + i2).padStart(4) + " + " + l.slice(0, w - 8))}
+`));
+          if (d.add.length > 8) out(`   ${dim("... +" + (d.add.length - 8) + " added")}
+`);
+        }
+      }
+      msgs.push({ role: "tool", tool_call_id: id, content: r.text || "(no output)" });
+    }
+    if (signal.aborted) throw new Error("aborted");
+  }
+  out(`
+ ${dim("stopped after 40 steps")}
+`);
+}
+
+// src/main.mjs
+var INIT = "Inspect this project (list the structure, read the key files) and write a concise AGENTS.md in the project root covering: what it is, how to build/test/run, layout, and conventions. Keep it under 40 lines.";
+state.session = newSession();
+var shortModel2 = () => cfg.model.split("/").pop();
+async function refreshCtx() {
+  state.ctxMax = Number(process.env.ISHCODE_CTXMAX) || await ctxLenFor(cfg.model);
+}
+function showPrompt() {
+  const ctx = state.lastCtx ? "  " + dim(fmtK(state.lastCtx) + (state.ctxMax ? ` (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : "")) : "";
+  const meta = `${purple("\u2503")} ${purple("Build")} ${dim("\xB7 " + shortModel2())}${cfg.effort ? " " + dim("\xB7") + " " + amber(cfg.effort) : ""}${cfg.permission === "ask" ? " " + dim("\xB7 ask") : ""}${ctx}`;
+  out("\n\n" + meta + "\x1B[1A\r");
+  state.rl.setPrompt(purple("\u2503") + " ");
+  state.rl.prompt();
+}
+var HELP = [
+  ["/model <id>", "set model"],
+  ["/models [filter|free]", "list OpenRouter models"],
+  ["/key <key>", "set API key"],
+  ["/effort low|medium|high|off", "reasoning effort"],
+  ["/perm", "toggle auto / ask"],
+  ["/compact", "summarize old context"],
+  ["/undo", "revert last file edit"],
+  ["/init", "generate AGENTS.md"],
+  ["@file", "attach a file to your message"],
+  ["/new", "new session"],
+  ["/resume [n]", "list or load sessions"],
+  ["!cmd", "run shell cmd yourself"],
+  ["/exit", "quit"]
+];
+async function command(line) {
+  const [cmd, ...rest] = line.slice(1).split(/\s+/);
+  const arg = rest.join(" ").trim();
+  const say = (s) => out(" " + s + "\n");
+  try {
+    switch (cmd) {
+      case "help":
+        out("\n");
+        HELP.forEach(([c, d]) => say(`${amber(c.padEnd(26))}${dim(d)}`));
+        break;
+      case "model":
+        if (arg) {
+          persist("model", arg);
+          await refreshCtx();
+        }
+        say(`model: ${green(cfg.model)}${state.ctxMax ? dim(" \xB7 ctx " + fmtK(state.ctxMax)) : ""}`);
+        break;
+      case "models": {
+        const all = await getModels();
+        const f = arg.toLowerCase();
+        const list = all.filter((m) => f === "free" ? m.id.endsWith(":free") : m.id.toLowerCase().includes(f)).slice(0, 15);
+        if (!list.length) say(dim("no match"));
+        list.forEach((m) => say(`${green(m.id)} ${dim(fmtK(m.context_length || 0))}`));
+        break;
+      }
+      case "key":
+        if (arg) {
+          persist("apiKey", arg);
+          say(green("key saved"));
+        } else say(cfg.apiKey ? dim("key set (" + cfg.apiKey.slice(0, 8) + "...)") : red("no key; use /key <key>"));
+        break;
+      case "effort":
+        if (["low", "medium", "high"].includes(arg)) persist("effort", arg);
+        else if (arg === "off") persist("effort", "");
+        say(`effort: ${cfg.effort || "default"}`);
+        break;
+      case "perm":
+        persist("permission", cfg.permission === "auto" ? "ask" : "auto");
+        say(`permissions: ${amber(cfg.permission)}`);
+        break;
+      case "compact": {
+        spinStart("compacting");
+        const ok = await compact(new AbortController().signal);
+        spinStop();
+        say(ok ? green("context compacted") : dim("nothing to compact"));
+        break;
+      }
+      case "undo": {
+        const r = undo();
+        say(r ? green("reverted ") + r : dim("nothing to undo"));
+        break;
+      }
+      case "new":
+      case "clear":
+        saveSession();
+        state.session = newSession();
+        state.lastCtx = 0;
+        say(dim("new session"));
+        break;
+      case "resume": {
+        const all = listSessions();
+        if (!arg) {
+          if (!all.length) say(dim("no saved sessions"));
+          all.forEach((s2, i) => say(`${amber(String(i + 1))} ${s2.title || "(untitled)"} ${dim("\xB7 " + s2.messages.length + " msgs \xB7 " + s2.cwd)}`));
+          break;
+        }
+        const s = all[parseInt(arg, 10) - 1];
+        if (!s) {
+          say(red("no such session"));
+          break;
+        }
+        saveSession();
+        state.session = s;
+        state.lastCtx = 0;
+        say(`resumed ${green(s.title || s.id)} ${dim("(" + s.messages.length + " messages)")}`);
+        break;
+      }
+      case "exit":
+      case "quit":
+        saveSession();
+        out("\x1B[?25h\n");
+        process.exit(0);
+        break;
+      default:
+        say(red("unknown command") + dim(" (try /help)"));
+    }
+  } catch (e) {
+    spinStop();
+    say(red("x " + e.message));
+  }
+}
+async function main() {
+  const args = process.argv.slice(2);
+  if (args[0] === "-h" || args[0] === "--help") {
+    out(`ishcode ${VERSION}
+usage: ishcode            interactive
+       ishcode "prompt"   one-shot
+env: OPENROUTER_API_KEY, ISHCODE_BASE
+`);
+    return;
+  }
+  if (args.length) {
+    if (!cfg.apiKey) {
+      out("no API key: set OPENROUTER_API_KEY or run ishcode once to enter it\n");
+      process.exit(1);
+    }
+    state.session.messages.push({ role: "user", content: args.join(" ") });
+    state.session.title = args.join(" ").slice(0, 60);
+    try {
+      await runTurn(new AbortController().signal);
+    } catch (e) {
+      spinStop();
+      out(`
+ ${red("x " + e.message)}
+`);
+      process.exitCode = 1;
+    }
+    saveSession();
+    return;
+  }
+  let hist = [];
+  try {
+    hist = fs5.readFileSync(HIST_FILE, "utf8").split("\n").filter(Boolean).slice(-200).reverse();
+  } catch {
+  }
+  state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist });
+  const rl = state.rl;
+  out(`
+ ${purple(bold("ishcode"))} ${dim(VERSION + " \xB7 " + cfg.model + " \xB7 " + process.cwd().replace(HOME, "~"))}
+ ${dim("/help for commands \xB7 ctrl+c to interrupt")}
+`);
+  if (!cfg.apiKey) {
+    out(`
+ ${amber("Paste your OpenRouter API key")} ${dim("(openrouter.ai/keys)")}
+`);
+    const k = (await ask(" key: ")).trim();
+    if (k) persist("apiKey", k);
+  }
+  refreshCtx().catch(() => {
+  });
+  let busy = false, ac = null, armed = false;
+  rl.on("SIGINT", () => {
+    if (busy) {
+      ac.abort();
+      return;
+    }
+    if (rl.line) {
+      rl.write(null, { ctrl: true, name: "u" });
+      return;
+    }
+    if (armed) {
+      saveSession();
+      out("\x1B[?25h\n");
+      process.exit(0);
+    }
+    armed = true;
+    setTimeout(() => armed = false, 2e3);
+    out(`
+
+ ${dim("press ctrl+c again to exit")}
+`);
+    showPrompt();
+  });
+  rl.on("close", () => {
+    saveSession();
+    out("\x1B[?25h\n");
+    process.exit(0);
+  });
+  let pend = [], timer = null;
+  rl.on("line", (raw) => {
+    if (busy) return;
+    pend.push(raw);
+    clearTimeout(timer);
+    timer = setTimeout(flush, 40);
+  });
+  async function flush() {
+    const lines = pend;
+    pend = [];
+    if (!lines.length) return;
+    if (process.stdin.isTTY) {
+      let rows = 0;
+      lines.forEach((l, i) => {
+        rows += Math.max(1, Math.ceil(((i ? 0 : 2) + l.length) / cols()));
+      });
+      out(`\x1B[${rows}A\r\x1B[J`);
+    }
+    const line = lines.join("\n").trim();
+    if (!line) {
+      showPrompt();
+      return;
+    }
+    try {
+      fs5.mkdirSync(path4.dirname(HIST_FILE), { recursive: true });
+      fs5.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n");
+    } catch {
+    }
+    let send = line;
+    if (line === "/init") send = INIT;
+    else if (line[0] === "/") {
+      await command(line);
+      showPrompt();
+      return;
+    } else if (line[0] === "!") {
+      panel(line);
+      busy = true;
+      ac = new AbortController();
+      spinStart("running");
+      const r = await run("sh", ["-c", line.slice(1)], ac.signal, 60);
+      spinStop();
+      r.text.split("\n").forEach((l) => out(" " + dim(l) + "\n"));
+      busy = false;
+      showPrompt();
+      return;
+    }
+    if (!cfg.apiKey) {
+      out(` ${red("no API key")} ${dim("use /key <key>")}
+`);
+      showPrompt();
+      return;
+    }
+    panel(line);
+    const m = expandMentions(send);
+    m.attached.forEach((x) => out(` ${dim("+ " + x)}
+`));
+    busy = true;
+    ac = new AbortController();
+    state.session.messages.push({ role: "user", content: m.text });
+    if (!state.session.title) state.session.title = line.slice(0, 60);
+    try {
+      await runTurn(ac.signal);
+    } catch (e) {
+      spinStop();
+      out(e.message === "aborted" ? `
+ ${dim("interrupted")}
+` : `
+ ${red("x " + e.message)}
+`);
+    }
+    busy = false;
+    saveSession();
+    showPrompt();
+  }
+  showPrompt();
+}
+main();

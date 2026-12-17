@@ -1,0 +1,36 @@
+export const out = s => process.stdout.write(s);
+export const cols = () => process.stdout.columns || 80;
+const col = n => s => `\x1b[38;5;${n}m${s}\x1b[0m`;
+export const purple = col(105), green = col(114), amber = col(214), dim = col(244), red = col(203), cyan = col(80);
+export const bold = s => `\x1b[1m${s}\x1b[22m`;
+export const BG = '\x1b[48;5;235m', RST = '\x1b[0m';
+export const fmtK = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n));
+
+export function panel(text) {
+  const inner = Math.max(10, cols() - 3);
+  const rows = [];
+  for (const raw of text.split('\n')) { let s = raw; do { rows.push(s.slice(0, inner)); s = s.slice(inner); } while (s.length); }
+  const row = t => out(`\x1b[38;5;105m┃${BG} ${t.padEnd(inner)}${RST}\n`);
+  out('\n'); row(''); rows.forEach(row); row('');
+}
+
+let fence = false;
+export const resetFence = () => { fence = false; };
+const inline = s => s.replace(/`([^`]+)`/g, (_, x) => green(x)).replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x)));
+export function mdLine(line) {
+  if (/^\s*```/.test(line)) { fence = !fence; return dim('  ' + line.trim()); }
+  if (fence) return cyan('  ' + line);
+  let m;
+  if ((m = line.match(/^#{1,6}\s+(.*)$/))) return ' ' + bold(amber(m[1]));
+  if ((m = line.match(/^(\s*)[-*]\s+(.*)$/))) return ' ' + m[1] + green('-') + ' ' + inline(m[2]);
+  if ((m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) return ' ' + m[1] + amber(m[2] + '.') + ' ' + inline(m[3]);
+  return ' ' + inline(line);
+}
+
+let spin = null;
+export function spinStart(label = 'thinking') {
+  if (!process.stdout.isTTY || spin) return;
+  let i = 0; const f = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; const t0 = Date.now();
+  spin = setInterval(() => out(`\r\x1b[2K ${purple(f[i++ % 10])} ${dim(label + ' ' + Math.floor((Date.now() - t0) / 1000) + 's')}`), 100);
+}
+export function spinStop() { if (!spin) return; clearInterval(spin); spin = null; out('\r\x1b[2K'); }

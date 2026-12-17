@@ -1,0 +1,117 @@
+import fs from 'node:fs';
+import { cfg, state } from './config.mjs';
+import { out, cols, purple, green, amber, dim, red, fmtK, mdLine, resetFence, spinStart, spinStop } from './term.mjs';
+import { chatStream } from './api.mjs';
+import { TOOLS, execTool, toolLabel } from './tools.mjs';
+
+export const ask = q => new Promise(r => state.rl.question(q, r));
+const shortModel = () => cfg.model.split('/').pop();
+
+function system() {
+  let s = `You are ishcode, a terse terminal coding agent. You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${new Date().toISOString().slice(0, 10)}.`;
+  for (const f of ['AGENTS.md', 'CLAUDE.md']) { try { s += `\n\n# ${f}\n` + fs.readFileSync(f, 'utf8').slice(0, 8000); break; } catch {} }
+  return s;
+}
+
+function buildMessages() {
+  const m = state.session.messages; const n = m.length;
+  return m.map((x, i) => (x.role === 'tool' && i < n - 8 && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + '\n...[old output trimmed]' } : x));
+}
+
+export async function compact(signal) {
+  const m = state.session.messages;
+  const users = m.map((x, i) => (x.role === 'user' ? i : -1)).filter(i => i >= 0);
+  const cut = users.length >= 3 ? users[users.length - 2] : users[users.length - 1];
+  if (cut == null || cut <= 0) return false;
+  const transcript = m.slice(0, cut).map(x => `[${x.role}] ` + (typeof x.content === 'string' ? x.content : '') + (x.tool_calls ? ' tool_calls: ' + x.tool_calls.map(t => t.function.name + ' ' + t.function.arguments).join('; ') : '')).join('\n').slice(-60000);
+  let summary = '';
+  await chatStream({ model: cfg.model, stream: true, messages: [
+    { role: 'system', content: 'Summarize this coding-session transcript for your own future context. Keep goals, decisions, files touched, commands run, current state and open TODOs. Dense, under 400 words.' },
+    { role: 'user', content: transcript }] }, signal, j => { const d = j.choices && j.choices[0] && j.choices[0].delta; if (d && d.content) summary += d.content; });
+  if (!summary.trim()) return false;
+  state.session.messages = [{ role: 'user', content: '[Summary of earlier conversation]\n' + summary.trim() }, { role: 'assistant', content: 'Got it. Continuing.' }, ...m.slice(cut)];
+  state.lastCtx = 0;
+  return true;
+}
+
+export async function runTurn(signal) {
+  const t0 = Date.now(); resetFence();
+  for (let step = 0; step < 40; step++) {
+    if (state.ctxMax && state.lastCtx > state.ctxMax * cfg.compactAt) {
+      spinStart('compacting');
+      try { if (await compact(signal)) { spinStop(); out(` ${dim('context compacted')}\n`); } } catch (e) { if (e.message === 'aborted') throw e; }
+      spinStop();
+    }
+    let text = '', pending = '', usage = null, shown = false;
+    const calls = []; const t1 = Date.now();
+    const body = { model: cfg.model, messages: [{ role: 'system', content: system() }, ...buildMessages()], tools: TOOLS, stream: true, usage: { include: true } };
+    if (cfg.effort) body.reasoning = { effort: cfg.effort };
+    const first = () => { if (!shown) { spinStop(); shown = true; out('\n'); } };
+    for (let attempt = 0; ; attempt++) {
+      spinStart();
+      try {
+        await chatStream(body, signal, j => {
+          if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+          if (j.usage) usage = j.usage;
+          const d = j.choices && j.choices[0] && j.choices[0].delta; if (!d) return;
+          if (d.content) {
+            first(); text += d.content; pending += d.content;
+            let i; while ((i = pending.indexOf('\n')) >= 0) { out(mdLine(pending.slice(0, i)) + '\n'); pending = pending.slice(i + 1); }
+          }
+          for (const tc of d.tool_calls || []) {
+            const k = tc.index || 0; const c = calls[k] || (calls[k] = { id: '', name: '', args: '' });
+            if (tc.id) c.id = tc.id; if (tc.function && tc.function.name) c.name += tc.function.name; if (tc.function && tc.function.arguments) c.args += tc.function.arguments;
+          }
+        });
+        break;
+      } catch (e) {
+        spinStop();
+        if (attempt < 2 && !shown && /^HTTP (429|5)/.test(e.message)) { await new Promise(r => setTimeout(r, 2000 * (attempt + 1))); continue; }
+        throw e;
+      }
+    }
+    spinStop();
+    if (pending) out(mdLine(pending) + '\n');
+    if (usage && usage.prompt_tokens) state.lastCtx = usage.prompt_tokens;
+    const real = calls.filter(Boolean);
+    if (!real.length) {
+      state.session.messages.push({ role: 'assistant', content: text });
+      const dur = (Date.now() - t0) / 1000, sec = Math.max(0.1, (Date.now() - t1) / 1000);
+      const toks = usage && usage.completion_tokens ? usage.completion_tokens : Math.round(text.length / 4);
+      out(`\n ${purple('Build')} ${dim(`· ${shortModel()} · ${dur.toFixed(1)}s · ${Math.round(toks / sec)} tok/s`)}\n`);
+      return;
+    }
+    const msgs = state.session.messages;
+    msgs.push({ role: 'assistant', content: text || null, tool_calls: real.map((c, i) => ({ id: c.id || 'call_' + step + '_' + i, type: 'function', function: { name: c.name, arguments: c.args || '{}' } })) });
+    const ids = msgs[msgs.length - 1].tool_calls.map(t => t.id);
+    for (let i = 0; i < real.length; i++) {
+      const c = real[i], id = ids[i];
+      if (signal.aborted) { msgs.push({ role: 'tool', tool_call_id: id, content: 'aborted by user' }); continue; }
+      let a = {}; try { a = JSON.parse(c.args || '{}'); } catch {}
+      out(` ${dim('▸')} ${amber(c.name)} ${dim(toolLabel(c.name, a).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6)))}\n`);
+      let r;
+      if (cfg.permission === 'ask' && state.rl && ['bash', 'write', 'edit'].includes(c.name)) {
+        const ans = (await ask(` ${amber('allow?')} ${dim('[Y/n]')} `)).trim().toLowerCase();
+        if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+      }
+      if (!r) { spinStart('running'); r = await execTool(c.name, a, signal); spinStop(); }
+      const lines = r.text.split('\n').filter(l => l.trim());
+      const w = Math.max(10, cols() - 6);
+      for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}\n`);
+      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines`)}\n`);
+      if (r.diff) {
+        const d = r.diff;
+        if (d.isNew) out(`   ${green('+' + d.add.length + ' lines')}\n`);
+        else {
+          d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + l.slice(0, w - 8))}\n`));
+          if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed')}\n`);
+          d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + l.slice(0, w - 8))}\n`));
+          if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added')}\n`);
+        }
+      }
+      msgs.push({ role: 'tool', tool_call_id: id, content: r.text || '(no output)' });
+    }
+    if (signal.aborted) throw new Error('aborted');
+  }
+  out(`\n ${dim('stopped after 40 steps')}\n`);
+}
