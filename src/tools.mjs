@@ -106,8 +106,6 @@ function walk(root, re, acc, rel = '', max = 300) {
   }
 }
 
-function pureGrep(pattern, targetPath, include, signal) {
-
 function searchFiles(files, { relFor, re, signal }) {
   const hits = [];
   for (const f of files) {
@@ -127,6 +125,7 @@ function searchFiles(files, { relFor, re, signal }) {
   return hits.length ? hits.join('\n') : 'no matches';
 }
 
+function pureGrep(pattern, targetPath, include, signal) {
   const re = new RegExp(pattern, 'i');
   const base = P(targetPath || '.');
   const incRe = include ? globRe(include) : null;
@@ -151,14 +150,16 @@ function fetchText(url, depth = 0, signal = null) {
     if (u.protocol !== 'http:' && u.protocol !== 'https:') { reject(new Error('unsupported protocol: ' + u.protocol)); return; }
     const lib = u.protocol === 'http:' ? http : https;
     const req = lib.get(u, { headers: { 'User-Agent': `ishcode/${VERSION}`, Accept: 'text/html,text/plain,*/*' } });
-    const finish = (err, val) => {
-      if (err) reject(err); else resolve(val);
-    };
-    wire(req, { signal, timeoutMs: 20000, settle: finish });
+    const { finish, cleanup } = wire(req, {
+      signal,
+      timeoutMs: 20000,
+      settle: (err, val) => (err ? reject(err) : resolve(val)),
+    });
     req.on('error', err => finish(err));
     req.on('response', res => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
         res.resume();
+        cleanup();
         resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
         return;
       }

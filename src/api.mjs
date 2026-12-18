@@ -48,7 +48,6 @@ function toAnthropicBody(body) {
 function anthropicStream(body, signal, onChunk) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) { reject(new Error('aborted')); return; }
-    let done = false;
     const { u, lib } = anthropicEndpoint();
     const data = JSON.stringify(toAnthropicBody(body));
     const req = lib.request({
@@ -64,12 +63,11 @@ function anthropicStream(body, signal, onChunk) {
         'User-Agent': `ishcode/${VERSION}`,
       },
     });
-    const finish = err => {
-      if (done) return;
-      done = true;
-      if (err) reject(err); else resolve();
-    };
-    wire(req, { signal, timeoutMs: 60000, settle: finish });
+    const { finish, isDone } = wire(req, {
+      signal,
+      timeoutMs: 60000,
+      settle: err => (err ? reject(err) : resolve()),
+    });
     req.on('error', err => finish(err));
     req.on('response', res => {
       if (res.statusCode >= 400) {
@@ -113,7 +111,7 @@ function anthropicStream(body, signal, onChunk) {
         while ((i = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, i); buf = buf.slice(i + 1);
           handleLine(line);
-          if (done) return;
+          if (isDone()) return;
         }
       });
       res.on('end', () => {
@@ -121,7 +119,7 @@ function anthropicStream(body, signal, onChunk) {
         finish();
       });
       res.on('error', err => finish(err));
-      res.on('close', () => { if (!done) finish(new Error('stream closed prematurely')); });
+      res.on('close', () => { if (!isDone()) finish(new Error('stream closed prematurely')); });
     });
     req.write(data); req.end();
   });
@@ -130,7 +128,6 @@ function anthropicStream(body, signal, onChunk) {
 function openaiStream(body, signal, onChunk) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) { reject(new Error('aborted')); return; }
-    let done = false;
     const u = new URL(cfg.baseURL.replace(/\/$/, '') + '/chat/completions');
     const lib = u.protocol === 'http:' ? http : https;
     const data = JSON.stringify(body);
@@ -138,12 +135,11 @@ function openaiStream(body, signal, onChunk) {
       hostname: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path: u.pathname + u.search, method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), Authorization: 'Bearer ' + cfg.apiKey, 'HTTP-Referer': 'https://github.com/xenxaarn/ishcode', 'X-Title': 'ishcode' },
     });
-    const finish = err => {
-      if (done) return;
-      done = true;
-      if (err) reject(err); else resolve();
-    };
-    wire(req, { signal, timeoutMs: 60000, settle: finish });
+    const { finish, isDone } = wire(req, {
+      signal,
+      timeoutMs: 60000,
+      settle: err => (err ? reject(err) : resolve()),
+    });
     req.on('error', err => finish(err));
     req.on('response', res => {
       if (res.statusCode >= 400) {
@@ -166,7 +162,7 @@ function openaiStream(body, signal, onChunk) {
         while ((i = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, i); buf = buf.slice(i + 1);
           handleLine(line);
-          if (done) return;
+          if (isDone()) return;
         }
       });
       res.on('end', () => {
@@ -174,7 +170,7 @@ function openaiStream(body, signal, onChunk) {
         finish();
       });
       res.on('error', err => finish(err));
-      res.on('close', () => { if (!done) finish(new Error('stream closed prematurely')); });
+      res.on('close', () => { if (!isDone()) finish(new Error('stream closed prematurely')); });
     });
     req.write(data); req.end();
   });

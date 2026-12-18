@@ -24,10 +24,10 @@ export function mdLine(line, st) {
   if (st.fence) return cyan('  ' + line);
   let m;
   if ((m = line.match(/^#{1,6}\s+(.*)$/))) return ' ' + bold(amber(m[1]));
-  if ((m = line.match(/^(\s*)[-*]\s+(.*)$/))) return m[1] + green('-') + ' ' + inline(m[2]);
-  if ((m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) return m[1] + amber(m[2] + '.') + ' ' + inline(m[3]);
+  if ((m = line.match(/^(\s*)[-*]\s+(.*)$/))) return ' ' + m[1] + green('-') + ' ' + inline(m[2]);
+  if ((m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) return ' ' + m[1] + amber(m[2] + '.') + ' ' + inline(m[3]);
   return ' ' + inline(line);
-};
+}
 
 let spin = null;
 export function spinStart(label = 'thinking') {

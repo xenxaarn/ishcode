@@ -103,8 +103,8 @@ function mdLine(line, st) {
   if (st.fence) return cyan("  " + line);
   let m;
   if (m = line.match(/^#{1,6}\s+(.*)$/)) return " " + bold(amber(m[1]));
-  if (m = line.match(/^(\s*)[-*]\s+(.*)$/)) return m[1] + green("-") + " " + inline(m[2]);
-  if (m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/)) return m[1] + amber(m[2] + ".") + " " + inline(m[3]);
+  if (m = line.match(/^(\s*)[-*]\s+(.*)$/)) return " " + m[1] + green("-") + " " + inline(m[2]);
+  if (m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/)) return " " + m[1] + amber(m[2] + ".") + " " + inline(m[3]);
   return " " + inline(line);
 }
 var spin = null;
@@ -129,11 +129,14 @@ import https from "node:https";
 // src/http.mjs
 function wire(req, { signal, timeoutMs = 6e4, settle }) {
   let done = false;
-  const finish = (err) => {
+  const cleanup = () => {
+    if (signal) signal.removeEventListener("abort", onAbort);
+  };
+  const finish = (err, val) => {
     if (done) return;
     done = true;
-    if (signal) signal.removeEventListener("abort", onAbort);
-    settle(err);
+    cleanup();
+    settle(err, val);
   };
   const onAbort = () => {
     req.destroy();
@@ -144,7 +147,7 @@ function wire(req, { signal, timeoutMs = 6e4, settle }) {
     req.destroy();
     finish(new Error("timeout"));
   });
-  return { req, finish };
+  return { req, finish, cleanup, isDone: () => done };
 }
 
 // src/api.mjs
@@ -197,7 +200,6 @@ function anthropicStream(body, signal, onChunk) {
       reject(new Error("aborted"));
       return;
     }
-    let done = false;
     const { u, lib } = anthropicEndpoint();
     const data = JSON.stringify(toAnthropicBody(body));
     const req = lib.request({
@@ -213,13 +215,11 @@ function anthropicStream(body, signal, onChunk) {
         "User-Agent": `ishcode/${VERSION}`
       }
     });
-    const finish = (err) => {
-      if (done) return;
-      done = true;
-      if (err) reject(err);
-      else resolve();
-    };
-    wire(req, { signal, timeoutMs: 6e4, settle: finish });
+    const { finish, isDone } = wire(req, {
+      signal,
+      timeoutMs: 6e4,
+      settle: (err) => err ? reject(err) : resolve()
+    });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 400) {
@@ -274,7 +274,7 @@ function anthropicStream(body, signal, onChunk) {
           const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
           handleLine(line);
-          if (done) return;
+          if (isDone()) return;
         }
       });
       res.on("end", () => {
@@ -283,7 +283,7 @@ function anthropicStream(body, signal, onChunk) {
       });
       res.on("error", (err) => finish(err));
       res.on("close", () => {
-        if (!done) finish(new Error("stream closed prematurely"));
+        if (!isDone()) finish(new Error("stream closed prematurely"));
       });
     });
     req.write(data);
@@ -296,7 +296,6 @@ function openaiStream(body, signal, onChunk) {
       reject(new Error("aborted"));
       return;
     }
-    let done = false;
     const u = new URL(cfg.baseURL.replace(/\/$/, "") + "/chat/completions");
     const lib = u.protocol === "http:" ? http : https;
     const data = JSON.stringify(body);
@@ -307,13 +306,11 @@ function openaiStream(body, signal, onChunk) {
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data), Authorization: "Bearer " + cfg.apiKey, "HTTP-Referer": "https://github.com/xenxaarn/ishcode", "X-Title": "ishcode" }
     });
-    const finish = (err) => {
-      if (done) return;
-      done = true;
-      if (err) reject(err);
-      else resolve();
-    };
-    wire(req, { signal, timeoutMs: 6e4, settle: finish });
+    const { finish, isDone } = wire(req, {
+      signal,
+      timeoutMs: 6e4,
+      settle: (err) => err ? reject(err) : resolve()
+    });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 400) {
@@ -351,7 +348,7 @@ function openaiStream(body, signal, onChunk) {
           const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
           handleLine(line);
-          if (done) return;
+          if (isDone()) return;
         }
       });
       res.on("end", () => {
@@ -360,7 +357,7 @@ function openaiStream(body, signal, onChunk) {
       });
       res.on("error", (err) => finish(err));
       res.on("close", () => {
-        if (!done) finish(new Error("stream closed prematurely"));
+        if (!isDone()) finish(new Error("stream closed prematurely"));
       });
     });
     req.write(data);
@@ -621,32 +618,32 @@ function walk(root, re, acc, rel = "", max = 300) {
     else if (re.test(r)) acc.push(r);
   }
 }
-function pureGrep(pattern, targetPath, include, signal) {
-  function searchFiles(files2, { relFor, re: re2, signal: signal2 }) {
-    const hits = [];
-    for (const f of files2) {
-      if (signal2 && signal2.aborted) break;
-      if (hits.length >= 200) break;
-      let raw;
-      try {
-        const fst = fs3.statSync(f);
-        if (fst.size > 2e6) continue;
-        raw = fs3.readFileSync(f);
-      } catch {
-        continue;
-      }
-      if (isBinary(raw)) continue;
-      const lines = raw.toString("utf8").split("\n");
-      const rel = relFor(f);
-      for (let i = 0; i < lines.length; i++) {
-        if (re2.test(lines[i])) {
-          hits.push(`${rel}:${i + 1}:${lines[i]}`);
-          if (hits.length >= 200) break;
-        }
+function searchFiles(files, { relFor, re, signal }) {
+  const hits = [];
+  for (const f of files) {
+    if (signal && signal.aborted) break;
+    if (hits.length >= 200) break;
+    let raw;
+    try {
+      const fst = fs3.statSync(f);
+      if (fst.size > 2e6) continue;
+      raw = fs3.readFileSync(f);
+    } catch {
+      continue;
+    }
+    if (isBinary(raw)) continue;
+    const lines = raw.toString("utf8").split("\n");
+    const rel = relFor(f);
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        hits.push(`${rel}:${i + 1}:${lines[i]}`);
+        if (hits.length >= 200) break;
       }
     }
-    return hits.length ? hits.join("\n") : "no matches";
   }
+  return hits.length ? hits.join("\n") : "no matches";
+}
+function pureGrep(pattern, targetPath, include, signal) {
   const re = new RegExp(pattern, "i");
   const base = P(targetPath || ".");
   const incRe = include ? globRe(include) : null;
@@ -682,15 +679,16 @@ function fetchText(url, depth = 0, signal = null) {
     }
     const lib = u.protocol === "http:" ? http2 : https2;
     const req = lib.get(u, { headers: { "User-Agent": `ishcode/${VERSION}`, Accept: "text/html,text/plain,*/*" } });
-    const finish = (err, val) => {
-      if (err) reject(err);
-      else resolve(val);
-    };
-    wire(req, { signal, timeoutMs: 2e4, settle: finish });
+    const { finish, cleanup } = wire(req, {
+      signal,
+      timeoutMs: 2e4,
+      settle: (err, val) => err ? reject(err) : resolve(val)
+    });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
         res.resume();
+        cleanup();
         resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
         return;
       }
@@ -1095,7 +1093,7 @@ async function command(line) {
   const arg = rest.join(" ").trim();
   const say = (s) => out(" " + s + "\n");
   try {
-    const h = COMMANDS[cmd];
+    const h = Object.hasOwn(COMMANDS, cmd) ? COMMANDS[cmd] : null;
     if (!h) {
       say(red("unknown command") + dim(" (try /help or /menu)"));
       return;
