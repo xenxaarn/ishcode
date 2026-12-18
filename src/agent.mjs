@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { cfg, state } from './config.mjs';
-import { out, cols, purple, green, amber, dim, red, fmtK, mdLine, resetFence, spinStart, spinStop } from './term.mjs';
+import { out, cols, purple, green, amber, dim, red, mdLine, resetFence, spinStart, spinStop } from './term.mjs';
 import { chatStream } from './api.mjs';
 import { TOOLS, execTool, toolLabel } from './tools.mjs';
 
@@ -20,6 +20,13 @@ const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal) signal.addEventListener('abort', onAbort, { once: true });
 });
 const shortModel = () => cfg.model.split('/').pop();
+
+function recordToolOutput(name, label, ok, text, diff) {
+  const entry = { name, label, ok, text: (text || '').slice(0, 20000), diff: diff || null, at: Date.now() };
+  state.toolOutputs.unshift(entry);
+  if (state.toolOutputs.length > 20) state.toolOutputs.length = 20;
+  return 1; // newest is always #1
+}
 
 function system() {
   let s = `You are ishcode, a terse terminal coding agent. You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${new Date().toISOString().slice(0, 10)}.`;
@@ -107,7 +114,8 @@ export async function runTurn(signal) {
       if (signal.aborted) { msgs.push({ role: 'tool', tool_call_id: id, content: 'aborted by user' }); continue; }
       let a = {}, parseErr = null;
       try { a = JSON.parse(c.args || '{}'); } catch (e) { parseErr = e; }
-      out(` ${dim('▸')} ${amber(c.name)} ${dim(toolLabel(c.name, a).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6)))}\n`);
+      const label = toolLabel(c.name, a).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
+      out(` ${dim('▸')} ${amber(c.name)} ${dim(label)}\n`);
       let r;
       if (parseErr) r = { ok: false, text: 'Error: invalid JSON arguments: ' + parseErr.message };
       else if (cfg.permission === 'ask' && ['bash', 'write', 'edit'].includes(c.name)) {
@@ -118,18 +126,19 @@ export async function runTurn(signal) {
         }
       }
       if (!r) { spinStart('running'); r = await execTool(c.name, a, signal); spinStop(); }
+      const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
       const lines = r.text.split('\n').filter(l => l.trim());
       const w = Math.max(10, cols() - 6);
       for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}\n`);
-      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines`)}\n`);
+      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines · /out ${refIdx}`)}\n`);
       if (r.diff) {
         const d = r.diff;
         if (d.isNew) out(`   ${green('+' + d.add.length + ' lines')}\n`);
         else {
           d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + l.slice(0, w - 8))}\n`));
-          if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed')}\n`);
+          if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed · /out ' + refIdx)}\n`);
           d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + l.slice(0, w - 8))}\n`));
-          if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added')}\n`);
+          if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added · /out ' + refIdx)}\n`);
         }
       }
       msgs.push({ role: 'tool', tool_call_id: id, content: r.text || '(no output)' });

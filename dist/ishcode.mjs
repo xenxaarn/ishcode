@@ -9,13 +9,23 @@ import readline from "node:readline";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-var VERSION = "0.3.0";
+var VERSION = "0.4.0";
 var HOME = os.homedir();
 var CFG_DIR = path.join(HOME, ".config", "ishcode");
 var CFG_FILE = path.join(CFG_DIR, "config.json");
 var SESS_DIR = path.join(HOME, ".local", "share", "ishcode", "sessions");
 var HIST_FILE = path.join(HOME, ".local", "share", "ishcode", "history");
-var DEFAULTS = { apiKey: "", baseURL: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat-v3.1:free", effort: "", permission: "auto", compactAt: 0.8 };
+var DEFAULTS = {
+  apiKey: "",
+  anthropicKey: "",
+  provider: "auto",
+  // 'auto' | 'openai' | 'anthropic'
+  baseURL: "https://openrouter.ai/api/v1",
+  model: "deepseek/deepseek-chat-v3.1:free",
+  effort: "",
+  permission: "auto",
+  compactAt: 0.8
+};
 var fileCfg = {};
 try {
   fileCfg = JSON.parse(fs.readFileSync(CFG_FILE, "utf8"));
@@ -23,7 +33,17 @@ try {
 }
 var cfg = { ...DEFAULTS, ...fileCfg };
 if (process.env.OPENROUTER_API_KEY) cfg.apiKey = process.env.OPENROUTER_API_KEY;
+if (process.env.ANTHROPIC_API_KEY) cfg.anthropicKey = process.env.ANTHROPIC_API_KEY;
 if (process.env.ISHCODE_BASE) cfg.baseURL = process.env.ISHCODE_BASE;
+if (process.env.ISHCODE_PROVIDER) cfg.provider = process.env.ISHCODE_PROVIDER;
+function isAnthropic() {
+  if (cfg.provider === "anthropic") return true;
+  if (cfg.provider === "openai") return false;
+  return /anthropic\.com/i.test(cfg.baseURL) || /^claude-/i.test(cfg.model) && !!cfg.anthropicKey && !process.env.ISHCODE_BASE;
+}
+function activeKey() {
+  return isAnthropic() ? cfg.anthropicKey || cfg.apiKey : cfg.apiKey;
+}
 function persist(k, v) {
   cfg[k] = v;
   fileCfg[k] = v;
@@ -36,7 +56,7 @@ function persist(k, v) {
   } catch {
   }
 }
-var state = { session: null, rl: null, lastCtx: 0, ctxMax: 0 };
+var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0 };
 
 // src/term.mjs
 var out = (s) => process.stdout.write(s);
@@ -108,7 +128,155 @@ function spinStop() {
 // src/api.mjs
 import http from "node:http";
 import https from "node:https";
-function chatStream(body, signal, onChunk) {
+function toAnthropicBody(body) {
+  let system2 = "";
+  const messages = [];
+  for (const m of body.messages || []) {
+    if (m.role === "system") {
+      system2 += (system2 ? "\n\n" : "") + (m.content || "");
+    } else if (m.role === "user") {
+      messages.push({ role: "user", content: typeof m.content === "string" ? m.content : "" });
+    } else if (m.role === "assistant") {
+      const content = [];
+      if (m.content) content.push({ type: "text", text: m.content });
+      for (const tc of m.tool_calls || []) {
+        let input = {};
+        try {
+          input = JSON.parse(tc.function && tc.function.arguments || "{}");
+        } catch {
+        }
+        content.push({ type: "tool_use", id: tc.id, name: tc.function.name, input });
+      }
+      if (content.length) messages.push({ role: "assistant", content });
+    } else if (m.role === "tool") {
+      const block = { type: "tool_result", tool_use_id: m.tool_call_id, content: m.content || "" };
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === "user" && Array.isArray(prev.content)) prev.content.push(block);
+      else messages.push({ role: "user", content: [block] });
+    }
+  }
+  const tools = (body.tools || []).map((t) => ({
+    name: t.function.name,
+    description: t.function.description,
+    input_schema: t.function.parameters
+  }));
+  const out2 = { model: body.model, max_tokens: 4096, stream: true, messages };
+  if (system2) out2.system = system2;
+  if (tools.length) out2.tools = tools;
+  return out2;
+}
+function anthropicStream(body, signal, onChunk) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    let done = false;
+    const base = /anthropic\.com/i.test(cfg.baseURL) || cfg.provider === "anthropic" && cfg.baseURL && !/openrouter\.ai/i.test(cfg.baseURL) ? cfg.baseURL.replace(/\/$/, "") : "https://api.anthropic.com";
+    const endpoint = base.endsWith("/v1") ? base + "/messages" : base + "/v1/messages";
+    const u = new URL(endpoint);
+    const lib = u.protocol === "http:" ? http : https;
+    const data = JSON.stringify(toAnthropicBody(body));
+    const req = lib.request({
+      hostname: u.hostname,
+      port: u.port || (u.protocol === "http:" ? 80 : 443),
+      path: u.pathname + u.search,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(data),
+        "x-api-key": activeKey(),
+        "anthropic-version": "2023-06-01",
+        "User-Agent": `ishcode/${VERSION}`
+      }
+    });
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = () => {
+      req.destroy();
+      finish(new Error("aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    req.setTimeout(6e4, () => {
+      req.destroy();
+      finish(new Error("timeout"));
+    });
+    req.on("error", (err) => finish(err));
+    req.on("response", (res) => {
+      if (res.statusCode >= 400) {
+        let b = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => b += d);
+        res.on("end", () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
+        res.on("error", (err) => finish(err));
+        return;
+      }
+      let buf = "", toolIdx = -1, promptToks = 0, outToks = 0;
+      const blockToToolIdx = /* @__PURE__ */ new Map();
+      res.setEncoding("utf8");
+      const handleLine = (raw) => {
+        const line = raw.trim();
+        if (!line.startsWith("data:")) return;
+        const p = line.slice(5).trim();
+        let ev;
+        try {
+          ev = JSON.parse(p);
+        } catch {
+          return;
+        }
+        try {
+          if (ev.type === "error") throw new Error(ev.error && ev.error.message || JSON.stringify(ev));
+          if (ev.type === "message_start" && ev.message && ev.message.usage) {
+            promptToks = ev.message.usage.input_tokens || 0;
+          } else if (ev.type === "content_block_start" && ev.content_block && ev.content_block.type === "tool_use") {
+            toolIdx++;
+            blockToToolIdx.set(ev.index, toolIdx);
+            onChunk({ choices: [{ delta: { tool_calls: [{ index: toolIdx, id: ev.content_block.id, function: { name: ev.content_block.name, arguments: "" } }] } }] });
+          } else if (ev.type === "content_block_delta" && ev.delta) {
+            if (ev.delta.type === "text_delta" && ev.delta.text) {
+              onChunk({ choices: [{ delta: { content: ev.delta.text } }] });
+            } else if (ev.delta.type === "input_json_delta" && ev.delta.partial_json != null) {
+              const ti = blockToToolIdx.get(ev.index) ?? 0;
+              onChunk({ choices: [{ delta: { tool_calls: [{ index: ti, function: { arguments: ev.delta.partial_json } }] } }] });
+            }
+          } else if (ev.type === "message_delta" && ev.usage) {
+            outToks = ev.usage.output_tokens || outToks;
+            onChunk({ usage: { prompt_tokens: promptToks, completion_tokens: outToks } });
+          }
+        } catch (e) {
+          req.destroy();
+          finish(e);
+        }
+      };
+      res.on("data", (d) => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          handleLine(line);
+          if (done) return;
+        }
+      });
+      res.on("end", () => {
+        if (buf.trim()) handleLine(buf);
+        finish();
+      });
+      res.on("error", (err) => finish(err));
+      res.on("close", () => {
+        if (!done) finish(new Error("stream closed prematurely"));
+      });
+    });
+    req.write(data);
+    req.end();
+  });
+}
+function openaiStream(body, signal, onChunk) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) {
       reject(new Error("aborted"));
@@ -194,9 +362,19 @@ function chatStream(body, signal, onChunk) {
     req.end();
   });
 }
+function chatStream(body, signal, onChunk) {
+  return isAnthropic() ? anthropicStream(body, signal, onChunk) : openaiStream(body, signal, onChunk);
+}
 var modelsCache = null;
 var modelsCacheBase = "";
 function getModels() {
+  if (isAnthropic()) {
+    return Promise.resolve([
+      { id: "claude-sonnet-4-20250514", context_length: 2e5 },
+      { id: "claude-3-5-haiku-20241022", context_length: 2e5 },
+      { id: "claude-3-7-sonnet-20250219", context_length: 2e5 }
+    ]);
+  }
   const base = cfg.baseURL.replace(/\/$/, "");
   if (modelsCache && modelsCacheBase === base) return Promise.resolve(modelsCache);
   return new Promise((resolve, reject) => {
@@ -625,6 +803,12 @@ var abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal) signal.addEventListener("abort", onAbort, { once: true });
 });
 var shortModel = () => cfg.model.split("/").pop();
+function recordToolOutput(name, label, ok, text, diff) {
+  const entry = { name, label, ok, text: (text || "").slice(0, 2e4), diff: diff || null, at: Date.now() };
+  state.toolOutputs.unshift(entry);
+  if (state.toolOutputs.length > 20) state.toolOutputs.length = 20;
+  return 1;
+}
 function system() {
   let s = `You are ishcode, a terse terminal coding agent. You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.`;
   for (const f of ["AGENTS.md", "CLAUDE.md"]) {
@@ -757,7 +941,8 @@ async function runTurn(signal) {
       } catch (e) {
         parseErr = e;
       }
-      out(` ${dim("\u25B8")} ${amber(c.name)} ${dim(toolLabel(c.name, a).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6)))}
+      const label = toolLabel(c.name, a).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6));
+      out(` ${dim("\u25B8")} ${amber(c.name)} ${dim(label)}
 `);
       let r;
       if (parseErr) r = { ok: false, text: "Error: invalid JSON arguments: " + parseErr.message };
@@ -773,11 +958,12 @@ async function runTurn(signal) {
         r = await execTool(c.name, a, signal);
         spinStop();
       }
+      const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
       const lines = r.text.split("\n").filter((l) => l.trim());
       const w = Math.max(10, cols() - 6);
       for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}
 `);
-      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines`)}
+      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines \xB7 /out ${refIdx}`)}
 `);
       if (r.diff) {
         const d = r.diff;
@@ -786,11 +972,11 @@ async function runTurn(signal) {
         else {
           d.del.slice(0, 8).forEach((l, i2) => out(`   ${red(String(d.at + i2).padStart(4) + " - " + l.slice(0, w - 8))}
 `));
-          if (d.del.length > 8) out(`   ${dim("... +" + (d.del.length - 8) + " removed")}
+          if (d.del.length > 8) out(`   ${dim("... +" + (d.del.length - 8) + " removed \xB7 /out " + refIdx)}
 `);
           d.add.slice(0, 8).forEach((l, i2) => out(`   ${green(String(d.at + i2).padStart(4) + " + " + l.slice(0, w - 8))}
 `));
-          if (d.add.length > 8) out(`   ${dim("... +" + (d.add.length - 8) + " added")}
+          if (d.add.length > 8) out(`   ${dim("... +" + (d.add.length - 8) + " added \xB7 /out " + refIdx)}
 `);
         }
       }
@@ -805,33 +991,113 @@ async function runTurn(signal) {
 
 // src/main.mjs
 var INIT = "Inspect this project (list the structure, read the key files) and write a concise AGENTS.md in the project root covering: what it is, how to build/test/run, layout, and conventions. Keep it under 40 lines.";
-state.session = newSession();
+function initTabs() {
+  const s = newSession();
+  state.tabs = [s];
+  state.activeTab = 0;
+  state.session = s;
+}
+function switchTab(idx) {
+  if (idx < 0 || idx >= state.tabs.length) return false;
+  saveSession();
+  state.activeTab = idx;
+  state.session = state.tabs[idx];
+  state.lastCtx = 0;
+  return true;
+}
+initTabs();
 var shortModel2 = () => cfg.model.split("/").pop();
 async function refreshCtx() {
   state.ctxMax = Number(process.env.ISHCODE_CTXMAX) || await ctxLenFor(cfg.model);
 }
 function showPrompt() {
   const ctx = state.lastCtx ? "  " + dim(fmtK(state.lastCtx) + (state.ctxMax ? ` (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : "")) : "";
-  const meta = `${purple("\u2503")} ${purple("Build")} ${dim("\xB7 " + shortModel2())}${cfg.effort ? " " + dim("\xB7") + " " + amber(cfg.effort) : ""}${cfg.permission === "ask" ? " " + dim("\xB7 ask") : ""}${ctx}`;
+  const tab = state.tabs.length > 1 ? " " + dim(`\xB7 tab ${state.activeTab + 1}/${state.tabs.length}`) : "";
+  const prov = isAnthropic() ? " " + dim("\xB7 anthropic") : "";
+  const meta = `${purple("\u2503")} ${purple("Build")} ${dim("\xB7 " + shortModel2())}${prov}${cfg.effort ? " " + dim("\xB7") + " " + amber(cfg.effort) : ""}${cfg.permission === "ask" ? " " + dim("\xB7 ask") : ""}${tab}${ctx}`;
   out("\n\n" + meta + "\x1B[1A\r");
   state.rl.setPrompt(purple("\u2503") + " ");
   state.rl.prompt();
 }
 var HELP = [
+  ["/menu", "command palette (pick by number)"],
+  ["/out [n|last]", "expand recent tool output"],
+  ["/tabs", "list open session tabs"],
+  ["/tab <new|next|prev|n|close>", "manage session tabs"],
+  ["/provider <auto|openai|anthropic>", "switch API provider"],
   ["/model <id>", "set model"],
-  ["/models [filter|free]", "list OpenRouter models"],
-  ["/key <key>", "set API key"],
+  ["/models [filter|free]", "list available models"],
+  ["/key <key>", "set API key for active provider"],
   ["/effort low|medium|high|off", "reasoning effort"],
   ["/perm", "toggle auto / ask"],
   ["/compact", "summarize old context"],
   ["/undo", "revert last file edit"],
   ["/init", "generate AGENTS.md"],
   ["@file", "attach a file to your message"],
-  ["/new", "new session"],
+  ["/new", "new session in current tab"],
   ["/resume [n]", "list or load sessions"],
   ["!cmd", "run shell cmd yourself"],
   ["/exit", "quit"]
 ];
+var PALETTE = [
+  ["/out", "expand last tool output"],
+  ["/tabs", "list session tabs"],
+  ["/tab new", "open new session tab"],
+  ["/models free", "list free models"],
+  ["/compact", "summarize old context"],
+  ["/undo", "revert last file edit"],
+  ["/perm", "toggle auto / ask"],
+  ["/init", "generate AGENTS.md"],
+  ["/resume", "list saved sessions"],
+  ["/new", "new session"],
+  ["/help", "show all commands"],
+  ["/exit", "quit"]
+];
+function printToolOutput(arg) {
+  const list = state.toolOutputs;
+  if (!list.length) {
+    out(" " + dim("no tool output recorded yet") + "\n");
+    return;
+  }
+  if (!arg) {
+    list.forEach((o2, i) => {
+      const lines = o2.text.split("\n").length;
+      out(` ${amber(String(i + 1).padStart(2))} ${o2.ok ? green(o2.name) : red(o2.name)} ${dim((o2.label || "").slice(0, 40))} ${dim(`\xB7 ${lines} lines`)}
+`);
+    });
+    return;
+  }
+  const idx = arg === "last" ? 0 : parseInt(arg, 10) - 1;
+  const o = list[idx];
+  if (!o) {
+    out(" " + red("no such output") + dim(` (1-${list.length})`) + "\n");
+    return;
+  }
+  out(`
+ ${amber(o.name)} ${dim(o.label || "")}
+`);
+  if (o.diff && !o.diff.isNew) {
+    o.diff.del.forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + " - " + l)}
+`));
+    o.diff.add.forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + " + " + l)}
+`));
+  }
+  o.text.split("\n").forEach((l) => out(" " + (o.ok ? dim(l) : red(l)) + "\n"));
+}
+async function runPalette() {
+  out("\n");
+  PALETTE.forEach(([c, d], i) => out(` ${amber(String(i + 1).padStart(2))} ${green(c.padEnd(14))} ${dim(d)}
+`));
+  const pick = (await ask(`
+ ${amber("pick #")} ${dim("(enter to cancel)")} `)).trim();
+  if (!pick) return null;
+  const entry = PALETTE[parseInt(pick, 10) - 1];
+  if (!entry) {
+    out(" " + red("invalid selection") + "\n");
+    return null;
+  }
+  return entry[0];
+}
 async function command(line) {
   const [cmd, ...rest] = line.slice(1).split(/\s+/);
   const arg = rest.join(" ").trim();
@@ -840,7 +1106,65 @@ async function command(line) {
     switch (cmd) {
       case "help":
         out("\n");
-        HELP.forEach(([c, d]) => say(`${amber(c.padEnd(26))}${dim(d)}`));
+        HELP.forEach(([c, d]) => say(`${amber(c.padEnd(32))}${dim(d)}`));
+        break;
+      case "out":
+        printToolOutput(arg);
+        break;
+      case "tabs":
+        state.tabs.forEach((s, i) => {
+          const mark = i === state.activeTab ? purple("\u25CF") : dim("\u25CB");
+          say(`${mark} ${amber(String(i + 1))} ${s.title || "(untitled)"} ${dim("\xB7 " + s.messages.length + " msgs")}`);
+        });
+        break;
+      case "tab": {
+        if (!arg || arg === "list") {
+          await command("/tabs");
+          break;
+        }
+        if (arg === "new") {
+          saveSession();
+          const s = newSession();
+          state.tabs.push(s);
+          state.activeTab = state.tabs.length - 1;
+          state.session = s;
+          state.lastCtx = 0;
+          say(green(`opened tab ${state.activeTab + 1}`));
+        } else if (arg === "next") {
+          switchTab((state.activeTab + 1) % state.tabs.length);
+          say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
+        } else if (arg === "prev") {
+          switchTab((state.activeTab - 1 + state.tabs.length) % state.tabs.length);
+          say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
+        } else if (arg === "close") {
+          saveSession();
+          if (state.tabs.length <= 1) {
+            initTabs();
+            state.lastCtx = 0;
+            say(dim("reset last tab"));
+          } else {
+            state.tabs.splice(state.activeTab, 1);
+            state.activeTab = Math.min(state.activeTab, state.tabs.length - 1);
+            state.session = state.tabs[state.activeTab];
+            state.lastCtx = 0;
+            say(`closed \xB7 now on tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
+          }
+        } else {
+          const idx = parseInt(arg, 10) - 1;
+          if (!switchTab(idx)) say(red("no such tab"));
+          else say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length} ${dim(state.session.title || "(untitled)")}`);
+        }
+        break;
+      }
+      case "provider":
+        if (["auto", "openai", "anthropic"].includes(arg)) {
+          persist("provider", arg);
+          await refreshCtx();
+        } else if (arg) {
+          say(red("usage: /provider auto|openai|anthropic"));
+          break;
+        }
+        say(`provider: ${green(cfg.provider)} ${dim("(active: " + (isAnthropic() ? "anthropic" : "openai") + ")")}`);
         break;
       case "model":
         if (arg) {
@@ -857,12 +1181,15 @@ async function command(line) {
         list.forEach((m) => say(`${green(m.id)} ${dim(fmtK(m.context_length || 0))}`));
         break;
       }
-      case "key":
+      case "key": {
+        const kName = isAnthropic() ? "anthropicKey" : "apiKey";
+        const cur = activeKey();
         if (arg) {
-          persist("apiKey", arg);
-          say(green("key saved"));
-        } else say(cfg.apiKey ? dim("key set (" + cfg.apiKey.slice(0, 8) + "...)") : red("no key; use /key <key>"));
+          persist(kName, arg);
+          say(green(`${kName} saved`));
+        } else say(cur ? dim(`${kName} set (${cur.slice(0, 8)}...)`) : red(`no ${kName}; use /key <key>`));
         break;
+      }
       case "effort":
         if (["low", "medium", "high"].includes(arg)) persist("effort", arg);
         else if (arg === "off") persist("effort", "");
@@ -892,6 +1219,7 @@ async function command(line) {
       case "clear":
         saveSession();
         state.session = newSession();
+        state.tabs[state.activeTab] = state.session;
         state.lastCtx = 0;
         say(dim("new session"));
         break;
@@ -909,6 +1237,7 @@ async function command(line) {
         }
         saveSession();
         state.session = s;
+        state.tabs[state.activeTab] = s;
         state.lastCtx = 0;
         say(`resumed ${green(s.title || s.id)} ${dim("(" + s.messages.length + " messages)")}`);
         break;
@@ -920,7 +1249,7 @@ async function command(line) {
         process.exit(0);
         break;
       default:
-        say(red("unknown command") + dim(" (try /help)"));
+        say(red("unknown command") + dim(" (try /help or /menu)"));
     }
   } catch (e) {
     spinStop();
@@ -933,13 +1262,13 @@ async function main() {
     out(`ishcode ${VERSION}
 usage: ishcode            interactive
        ishcode "prompt"   one-shot
-env: OPENROUTER_API_KEY, ISHCODE_BASE
+env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
 `);
     return;
   }
   if (args.length) {
-    if (!cfg.apiKey) {
-      out("no API key: set OPENROUTER_API_KEY or run ishcode once to enter it\n");
+    if (!activeKey()) {
+      out("no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n");
       process.exit(1);
     }
     state.session.messages.push({ role: "user", content: args.join(" ") });
@@ -965,14 +1294,16 @@ env: OPENROUTER_API_KEY, ISHCODE_BASE
   const rl = state.rl;
   out(`
  ${purple(bold("ishcode"))} ${dim(VERSION + " \xB7 " + cfg.model + " \xB7 " + process.cwd().replace(HOME, "~"))}
- ${dim("/help for commands \xB7 ctrl+c to interrupt")}
+ ${dim("/menu palette \xB7 /help commands \xB7 ctrl+c to interrupt")}
 `);
-  if (!cfg.apiKey) {
+  if (!activeKey()) {
+    const label = isAnthropic() ? "Anthropic" : "OpenRouter";
+    const hint = isAnthropic() ? "console.anthropic.com" : "openrouter.ai/keys";
     out(`
- ${amber("Paste your OpenRouter API key")} ${dim("(openrouter.ai/keys)")}
+ ${amber(`Paste your ${label} API key`)} ${dim(`(${hint})`)}
 `);
     const k = (await ask(" key: ")).trim();
-    if (k) persist("apiKey", k);
+    if (k) persist(isAnthropic() ? "anthropicKey" : "apiKey", k);
   }
   refreshCtx().catch(() => {
   });
@@ -1022,10 +1353,18 @@ env: OPENROUTER_API_KEY, ISHCODE_BASE
       });
       out(`\x1B[${rows}A\r\x1B[J`);
     }
-    const line = lines.join("\n").trim();
+    let line = lines.join("\n").trim();
     if (!line) {
       showPrompt();
       return;
+    }
+    if (line === "/" || line === "/menu") {
+      const picked = await runPalette();
+      if (!picked) {
+        showPrompt();
+        return;
+      }
+      line = picked;
     }
     if (!/^\/key(\s|$)/.test(line)) {
       try {
@@ -1052,7 +1391,7 @@ env: OPENROUTER_API_KEY, ISHCODE_BASE
       showPrompt();
       return;
     }
-    if (!cfg.apiKey) {
+    if (!activeKey()) {
       out(` ${red("no API key")} ${dim("use /key <key>")}
 `);
       showPrompt();
