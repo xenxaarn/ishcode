@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { cfg, persist, state, VERSION, HOME, HIST_FILE, isAnthropic, activeKey } from './config.mjs';
+import { cfg, persist, state, VERSION, HOME, HIST_FILE, isAnthropic, activeKey, shortModel } from './config.mjs';
 import { out, cols, purple, green, amber, dim, red, bold, fmtK, panel, spinStart, spinStop } from './term.mjs';
 import { getModels, ctxLenFor } from './api.mjs';
 import { newSession, saveSession, listSessions } from './session.mjs';
@@ -26,7 +26,6 @@ function switchTab(idx) {
 }
 initTabs();
 
-const shortModel = () => cfg.model.split('/').pop();
 async function refreshCtx() { state.ctxMax = Number(process.env.ISHCODE_CTXMAX) || await ctxLenFor(cfg.model); }
 
 function showPrompt() {

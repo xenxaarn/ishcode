@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { cfg, state } from './config.mjs';
+import { cfg, state, shortModel } from './config.mjs';
 import { out, cols, purple, green, amber, dim, red, mdLine, resetFence, spinStart, spinStop } from './term.mjs';
 import { chatStream } from './api.mjs';
 import { TOOLS, execTool, toolLabel } from './tools.mjs';
@@ -19,7 +19,6 @@ const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
   const t = setTimeout(() => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); }, ms);
   if (signal) signal.addEventListener('abort', onAbort, { once: true });
 });
-const shortModel = () => cfg.model.split('/').pop();
 
 function recordToolOutput(name, label, ok, text, diff) {
   const entry = { name, label, ok, text: (text || '').slice(0, 20000), diff: diff || null, at: Date.now() };

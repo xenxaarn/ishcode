@@ -42,3 +42,4 @@ export function persist(k, v) {
   try { fs.chmodSync(CFG_FILE, 0o600); } catch {}
 }
 export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0 };
+export const shortModel = () => (cfg.model || '').split('/').pop();
