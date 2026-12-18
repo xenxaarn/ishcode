@@ -2,6 +2,13 @@ import http from 'node:http';
 import https from 'node:https';
 import { cfg, isAnthropic, activeKey, VERSION } from './config.mjs';
 
+function anthropicEndpoint() {
+  const base = (/anthropic\.com/i.test(cfg.baseURL) || (cfg.provider === 'anthropic' && cfg.baseURL && !/openrouter\.ai/i.test(cfg.baseURL))) ? cfg.baseURL.replace(/\/$/, '') : 'https://api.anthropic.com';
+  const endpoint = base.endsWith('/v1') ? base + '/messages' : base + '/v1/messages';
+  const u = new URL(endpoint);
+  return { u, lib: u.protocol === 'http:' ? http : https };
+}
+
 function toAnthropicBody(body) {
   let system = '';
   const messages = [];
@@ -41,10 +48,7 @@ function anthropicStream(body, signal, onChunk) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) { reject(new Error('aborted')); return; }
     let done = false;
-    const base = (/anthropic\.com/i.test(cfg.baseURL) || (cfg.provider === 'anthropic' && cfg.baseURL && !/openrouter\.ai/i.test(cfg.baseURL))) ? cfg.baseURL.replace(/\/$/, '') : 'https://api.anthropic.com';
-    const endpoint = base.endsWith('/v1') ? base + '/messages' : base + '/v1/messages';
-    const u = new URL(endpoint);
-    const lib = u.protocol === 'http:' ? http : https;
+    const { u, lib } = anthropicEndpoint();
     const data = JSON.stringify(toAnthropicBody(body));
     const req = lib.request({
       hostname: u.hostname,
