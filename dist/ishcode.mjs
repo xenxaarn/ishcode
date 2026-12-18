@@ -57,6 +57,7 @@ function persist(k, v) {
   }
 }
 var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0 };
+var shortModel = () => (cfg.model || "").split("/").pop();
 
 // src/term.mjs
 var out = (s) => process.stdout.write(s);
@@ -89,25 +90,21 @@ function panel(text) {
   rows.forEach(row);
   row("");
 }
-var fence = false;
-var resetFence = () => {
-  fence = false;
-};
 var inline = (s) => {
   const spans = [];
   const safe = s.replace(/`([^`]+)`/g, (_, x) => `\0C${spans.push(green(x)) - 1}\0`);
   return safe.replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x))).replace(/\0C(\d+)\0/g, (_, i) => spans[i]);
 };
-function mdLine(line) {
+function mdLine(line, st) {
   if (/^\s*```/.test(line)) {
-    fence = !fence;
+    st.fence = !st.fence;
     return dim("  " + line.trim());
   }
-  if (fence) return cyan("  " + line);
+  if (st.fence) return cyan("  " + line);
   let m;
   if (m = line.match(/^#{1,6}\s+(.*)$/)) return " " + bold(amber(m[1]));
-  if (m = line.match(/^(\s*)[-*]\s+(.*)$/)) return " " + m[1] + green("-") + " " + inline(m[2]);
-  if (m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/)) return " " + m[1] + amber(m[2] + ".") + " " + inline(m[3]);
+  if (m = line.match(/^(\s*)[-*]\s+(.*)$/)) return m[1] + green("-") + " " + inline(m[2]);
+  if (m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/)) return m[1] + amber(m[2] + ".") + " " + inline(m[3]);
   return " " + inline(line);
 }
 var spin = null;
@@ -802,7 +799,6 @@ var abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
   }, ms);
   if (signal) signal.addEventListener("abort", onAbort, { once: true });
 });
-var shortModel = () => cfg.model.split("/").pop();
 function recordToolOutput(name, label, ok, text, diff) {
   const entry = { name, label, ok, text: (text || "").slice(0, 2e4), diff: diff || null, at: Date.now() };
   state.toolOutputs.unshift(entry);
@@ -850,7 +846,7 @@ async function compact(signal) {
 }
 async function runTurn(signal) {
   const t0 = Date.now();
-  resetFence();
+  const mdSt = { fence: false };
   for (let step = 0; step < 40; step++) {
     if (state.ctxMax && state.lastCtx > state.ctxMax * cfg.compactAt) {
       spinStart("compacting");
@@ -891,7 +887,7 @@ async function runTurn(signal) {
             pending += d.content;
             let i;
             while ((i = pending.indexOf("\n")) >= 0) {
-              out(mdLine(pending.slice(0, i)) + "\n");
+              out(mdLine(pending.slice(0, i), mdSt) + "\n");
               pending = pending.slice(i + 1);
             }
           }
@@ -914,7 +910,7 @@ async function runTurn(signal) {
       }
     }
     spinStop();
-    if (pending) out(mdLine(pending) + "\n");
+    if (pending) out(mdLine(pending, mdSt) + "\n");
     if (usage && usage.prompt_tokens) state.lastCtx = usage.prompt_tokens;
     const real = calls.filter(Boolean);
     if (!real.length) {
@@ -1006,7 +1002,6 @@ function switchTab(idx) {
   return true;
 }
 initTabs();
-var shortModel2 = () => cfg.model.split("/").pop();
 async function refreshCtx() {
   state.ctxMax = Number(process.env.ISHCODE_CTXMAX) || await ctxLenFor(cfg.model);
 }
@@ -1014,7 +1009,7 @@ function showPrompt() {
   const ctx = state.lastCtx ? "  " + dim(fmtK(state.lastCtx) + (state.ctxMax ? ` (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : "")) : "";
   const tab = state.tabs.length > 1 ? " " + dim(`\xB7 tab ${state.activeTab + 1}/${state.tabs.length}`) : "";
   const prov = isAnthropic() ? " " + dim("\xB7 anthropic") : "";
-  const meta = `${purple("\u2503")} ${purple("Build")} ${dim("\xB7 " + shortModel2())}${prov}${cfg.effort ? " " + dim("\xB7") + " " + amber(cfg.effort) : ""}${cfg.permission === "ask" ? " " + dim("\xB7 ask") : ""}${tab}${ctx}`;
+  const meta = `${purple("\u2503")} ${purple("Build")} ${dim("\xB7 " + shortModel())}${prov}${cfg.effort ? " " + dim("\xB7") + " " + amber(cfg.effort) : ""}${cfg.permission === "ask" ? " " + dim("\xB7 ask") : ""}${tab}${ctx}`;
   out("\n\n" + meta + "\x1B[1A\r");
   state.rl.setPrompt(purple("\u2503") + " ");
   state.rl.prompt();

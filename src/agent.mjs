@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { cfg, state, shortModel } from './config.mjs';
-import { out, cols, purple, green, amber, dim, red, mdLine, resetFence, spinStart, spinStop } from './term.mjs';
+import { out, cols, purple, green, amber, dim, red, mdLine, spinStart, spinStop } from './term.mjs';
 import { chatStream } from './api.mjs';
 import { TOOLS, execTool, toolLabel } from './tools.mjs';
 
@@ -58,7 +58,7 @@ export async function compact(signal) {
 }
 
 export async function runTurn(signal) {
-  const t0 = Date.now(); resetFence();
+  const t0 = Date.now(); const mdSt = { fence: false };
   for (let step = 0; step < 40; step++) {
     if (state.ctxMax && state.lastCtx > state.ctxMax * cfg.compactAt) {
       spinStart('compacting');
@@ -79,7 +79,7 @@ export async function runTurn(signal) {
           const d = j.choices && j.choices[0] && j.choices[0].delta; if (!d) return;
           if (d.content) {
             first(); text += d.content; pending += d.content;
-            let i; while ((i = pending.indexOf('\n')) >= 0) { out(mdLine(pending.slice(0, i)) + '\n'); pending = pending.slice(i + 1); }
+            let i; while ((i = pending.indexOf('\n')) >= 0) { out(mdLine(pending.slice(0, i), mdSt) + '\n'); pending = pending.slice(i + 1); }
           }
           for (const tc of d.tool_calls || []) {
             const k = tc.index != null ? tc.index : (tc.id ? calls.length : Math.max(0, calls.length - 1));
@@ -95,7 +95,7 @@ export async function runTurn(signal) {
       }
     }
     spinStop();
-    if (pending) out(mdLine(pending) + '\n');
+    if (pending) out(mdLine(pending, mdSt) + '\n');
     if (usage && usage.prompt_tokens) state.lastCtx = usage.prompt_tokens;
     const real = calls.filter(Boolean);
     if (!real.length) {

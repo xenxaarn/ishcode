@@ -14,22 +14,20 @@ export function panel(text) {
   out('\n'); row(''); rows.forEach(row); row('');
 }
 
-let fence = false;
-export const resetFence = () => { fence = false; };
 const inline = s => {
   const spans = [];
   const safe = s.replace(/`([^`]+)`/g, (_, x) => `\0C${spans.push(green(x)) - 1}\0`);
   return safe.replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x))).replace(/\0C(\d+)\0/g, (_, i) => spans[i]);
 };
-export function mdLine(line) {
-  if (/^\s*```/.test(line)) { fence = !fence; return dim('  ' + line.trim()); }
-  if (fence) return cyan('  ' + line);
+export function mdLine(line, st) {
+  if (/^\s*```/.test(line)) { st.fence = !st.fence; return dim('  ' + line.trim()); }
+  if (st.fence) return cyan('  ' + line);
   let m;
   if ((m = line.match(/^#{1,6}\s+(.*)$/))) return ' ' + bold(amber(m[1]));
-  if ((m = line.match(/^(\s*)[-*]\s+(.*)$/))) return ' ' + m[1] + green('-') + ' ' + inline(m[2]);
-  if ((m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) return ' ' + m[1] + amber(m[2] + '.') + ' ' + inline(m[3]);
+  if ((m = line.match(/^(\s*)[-*]\s+(.*)$/))) return m[1] + green('-') + ' ' + inline(m[2]);
+  if ((m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) return m[1] + amber(m[2] + '.') + ' ' + inline(m[3]);
   return ' ' + inline(line);
-}
+};
 
 let spin = null;
 export function spinStart(label = 'thinking') {
