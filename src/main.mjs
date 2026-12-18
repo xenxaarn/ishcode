@@ -108,7 +108,7 @@ async function command(line) {
   const [cmd, ...rest] = line.slice(1).split(/\s+/); const arg = rest.join(' ').trim();
   const say = s => out(' ' + s + '\n');
   try {
-    const h = Object.hasOwn(COMMANDS, cmd) ? COMMANDS[cmd] : null;
+    const h = Object.prototype.hasOwnProperty.call(COMMANDS, cmd) ? COMMANDS[cmd] : null;
     if (!h) { say(red('unknown command') + dim(' (try /help or /menu)')); return; }
     await h(arg, say);
   } catch (e) { spinStop(); say(red('x ' + e.message)); }
