@@ -4,11 +4,21 @@ if (typeof global.AbortController === 'undefined') {
       this._listeners = [];
       this.signal = {
         aborted: false,
-        addEventListener: (type, fn) => {
-          if (type === 'abort') this._listeners.push(fn);
+        addEventListener: (type, fn, opts) => {
+          if (type !== 'abort') return;
+          if (opts && opts.once) {
+            const wrap = () => {
+              this.signal.removeEventListener('abort', wrap);
+              fn();
+            };
+            wrap._orig = fn;
+            this._listeners.push(wrap);
+          } else {
+            this._listeners.push(fn);
+          }
         },
         removeEventListener: (type, fn) => {
-          this._listeners = this._listeners.filter(f => f !== fn);
+          this._listeners = this._listeners.filter(f => f !== fn && f._orig !== fn);
         }
       };
     }

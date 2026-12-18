@@ -16,6 +16,9 @@ if (process.env.ISHCODE_BASE) cfg.baseURL = process.env.ISHCODE_BASE;
 export function persist(k, v) {
   cfg[k] = v; fileCfg[k] = v;
   fs.mkdirSync(CFG_DIR, { recursive: true });
-  fs.writeFileSync(CFG_FILE, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
+  const tmp = `${CFG_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, CFG_FILE);
+  try { fs.chmodSync(CFG_FILE, 0o600); } catch {}
 }
 export const state = { session: null, rl: null, lastCtx: 0, ctxMax: 0 };

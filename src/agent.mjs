@@ -4,7 +4,21 @@ import { out, cols, purple, green, amber, dim, red, fmtK, mdLine, resetFence, sp
 import { chatStream } from './api.mjs';
 import { TOOLS, execTool, toolLabel } from './tools.mjs';
 
-export const ask = q => new Promise(r => state.rl.question(q, r));
+export const ask = (q, signal) => new Promise((resolve, reject) => {
+  if (signal && signal.aborted) { reject(new Error('aborted')); return; }
+  const onAbort = () => reject(new Error('aborted'));
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  state.rl.question(q, { signal }, ans => {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    resolve(ans);
+  });
+});
+const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal && signal.aborted) { reject(new Error('aborted')); return; }
+  const onAbort = () => { clearTimeout(t); reject(new Error('aborted')); };
+  const t = setTimeout(() => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+});
 const shortModel = () => cfg.model.split('/').pop();
 
 function system() {
@@ -15,7 +29,7 @@ function system() {
 
 function buildMessages() {
   const m = state.session.messages; const n = m.length;
-  return m.map((x, i) => (x.role === 'tool' && i < n - 8 && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + '\n...[old output trimmed]' } : x));
+  return m.map((x, i) => (x.role === 'tool' && i < n - 8 && typeof x.content === 'string' && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + '\n...[old output trimmed]' } : x));
 }
 
 export async function compact(signal) {
@@ -27,7 +41,10 @@ export async function compact(signal) {
   let summary = '';
   await chatStream({ model: cfg.model, stream: true, messages: [
     { role: 'system', content: 'Summarize this coding-session transcript for your own future context. Keep goals, decisions, files touched, commands run, current state and open TODOs. Dense, under 400 words.' },
-    { role: 'user', content: transcript }] }, signal, j => { const d = j.choices && j.choices[0] && j.choices[0].delta; if (d && d.content) summary += d.content; });
+    { role: 'user', content: transcript }] }, signal, j => {
+      if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+      const d = j.choices && j.choices[0] && j.choices[0].delta; if (d && d.content) summary += d.content;
+    });
   if (!summary.trim()) return false;
   state.session.messages = [{ role: 'user', content: '[Summary of earlier conversation]\n' + summary.trim() }, { role: 'assistant', content: 'Got it. Continuing.' }, ...m.slice(cut)];
   state.lastCtx = 0;
@@ -59,14 +76,15 @@ export async function runTurn(signal) {
             let i; while ((i = pending.indexOf('\n')) >= 0) { out(mdLine(pending.slice(0, i)) + '\n'); pending = pending.slice(i + 1); }
           }
           for (const tc of d.tool_calls || []) {
-            const k = tc.index || 0; const c = calls[k] || (calls[k] = { id: '', name: '', args: '' });
+            const k = tc.index != null ? tc.index : (tc.id ? calls.length : Math.max(0, calls.length - 1));
+            const c = calls[k] || (calls[k] = { id: '', name: '', args: '' });
             if (tc.id) c.id = tc.id; if (tc.function && tc.function.name) c.name += tc.function.name; if (tc.function && tc.function.arguments) c.args += tc.function.arguments;
           }
         });
         break;
       } catch (e) {
         spinStop();
-        if (attempt < 2 && !shown && /^HTTP (429|5)/.test(e.message)) { await new Promise(r => setTimeout(r, 2000 * (attempt + 1))); continue; }
+        if (attempt < 2 && !shown && /^HTTP (429|5)/.test(e.message)) { await abortableSleep(2000 * (attempt + 1), signal); continue; }
         throw e;
       }
     }
@@ -87,12 +105,17 @@ export async function runTurn(signal) {
     for (let i = 0; i < real.length; i++) {
       const c = real[i], id = ids[i];
       if (signal.aborted) { msgs.push({ role: 'tool', tool_call_id: id, content: 'aborted by user' }); continue; }
-      let a = {}; try { a = JSON.parse(c.args || '{}'); } catch {}
+      let a = {}, parseErr = null;
+      try { a = JSON.parse(c.args || '{}'); } catch (e) { parseErr = e; }
       out(` ${dim('▸')} ${amber(c.name)} ${dim(toolLabel(c.name, a).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6)))}\n`);
       let r;
-      if (cfg.permission === 'ask' && state.rl && ['bash', 'write', 'edit'].includes(c.name)) {
-        const ans = (await ask(` ${amber('allow?')} ${dim('[Y/n]')} `)).trim().toLowerCase();
-        if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+      if (parseErr) r = { ok: false, text: 'Error: invalid JSON arguments: ' + parseErr.message };
+      else if (cfg.permission === 'ask' && ['bash', 'write', 'edit'].includes(c.name)) {
+        if (!state.rl) r = { ok: false, text: 'Permission denied: non-interactive mode with permission=ask' };
+        else {
+          const ans = (await ask(` ${amber('allow?')} ${dim('[Y/n]')} `, signal)).trim().toLowerCase();
+          if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+        }
       }
       if (!r) { spinStart('running'); r = await execTool(c.name, a, signal); spinStop(); }
       const lines = r.text.split('\n').filter(l => l.trim());

@@ -41,7 +41,12 @@ async function command(line) {
         break;
       }
       case 'key': if (arg) { persist('apiKey', arg); say(green('key saved')); } else say(cfg.apiKey ? dim('key set (' + cfg.apiKey.slice(0, 8) + '...)') : red('no key; use /key <key>')); break;
-      case 'effort': if (['low', 'medium', 'high'].includes(arg)) persist('effort', arg); else if (arg === 'off') persist('effort', ''); say(`effort: ${cfg.effort || 'default'}`); break;
+      case 'effort':
+        if (['low', 'medium', 'high'].includes(arg)) persist('effort', arg);
+        else if (arg === 'off') persist('effort', '');
+        else if (arg) { say(red('usage: /effort low|medium|high|off')); break; }
+        say(`effort: ${cfg.effort || 'default'}`);
+        break;
       case 'perm': persist('permission', cfg.permission === 'auto' ? 'ask' : 'auto'); say(`permissions: ${amber(cfg.permission)}`); break;
       case 'compact': { spinStart('compacting'); const ok = await compact(new AbortController().signal); spinStop(); say(ok ? green('context compacted') : dim('nothing to compact')); break; }
       case 'undo': { const r = undo(); say(r ? green('reverted ') + r : dim('nothing to undo')); break; }
@@ -90,10 +95,12 @@ async function main() {
   rl.on('line', raw => { if (busy) return; pend.push(raw); clearTimeout(timer); timer = setTimeout(flush, 40); });
   async function flush() {
     const lines = pend; pend = []; if (!lines.length) return;
-    if (process.stdin.isTTY) { let rows = 0; lines.forEach((l, i) => { rows += Math.max(1, Math.ceil(((i ? 0 : 2) + l.length) / cols())); }); out(`\x1b[${rows}A\r\x1b[J`); }
+    if (process.stdin.isTTY && process.stdout.isTTY) { let rows = 0; lines.forEach((l, i) => { rows += Math.max(1, Math.ceil(((i ? 0 : 2) + l.length) / cols())); }); out(`\x1b[${rows}A\r\x1b[J`); }
     const line = lines.join('\n').trim();
     if (!line) { showPrompt(); return; }
-    try { fs.mkdirSync(path.dirname(HIST_FILE), { recursive: true }); fs.appendFileSync(HIST_FILE, line.replace(/\n/g, ' ') + '\n'); } catch {}
+    if (!/^\/key(\s|$)/.test(line)) {
+      try { fs.mkdirSync(path.dirname(HIST_FILE), { recursive: true }); fs.appendFileSync(HIST_FILE, line.replace(/\n/g, ' ') + '\n', { mode: 0o600 }); } catch {}
+    }
     let send = line;
     if (line === '/init') send = INIT;
     else if (line[0] === '/') { await command(line); showPrompt(); return; }

@@ -16,7 +16,11 @@ export function panel(text) {
 
 let fence = false;
 export const resetFence = () => { fence = false; };
-const inline = s => s.replace(/`([^`]+)`/g, (_, x) => green(x)).replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x)));
+const inline = s => {
+  const spans = [];
+  const safe = s.replace(/`([^`]+)`/g, (_, x) => `\0C${spans.push(green(x)) - 1}\0`);
+  return safe.replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x))).replace(/\0C(\d+)\0/g, (_, i) => spans[i]);
+};
 export function mdLine(line) {
   if (/^\s*```/.test(line)) { fence = !fence; return dim('  ' + line.trim()); }
   if (fence) return cyan('  ' + line);

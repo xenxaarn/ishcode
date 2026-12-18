@@ -3,12 +3,20 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import { spawn } from 'node:child_process';
-import { HOME } from './config.mjs';
+import { HOME, VERSION } from './config.mjs';
 
 const P = p => path.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
 export const cap = (s, n = 20000) => (s.length > n ? s.slice(0, n / 2) + '\n...[truncated]...\n' + s.slice(-n / 2) : s);
+const isBinary = buf => buf.subarray(0, 512).includes(0);
 const undoStack = [];
-function snap(f) { const ex = fs.existsSync(f); undoStack.push({ f, existed: ex, content: ex ? fs.readFileSync(f, 'utf8') : null }); if (undoStack.length > 50) undoStack.shift(); }
+function snap(f) {
+  const ex = fs.existsSync(f);
+  if (ex) {
+    try { if (fs.statSync(f).size > 1e6) return; } catch { return; }
+  }
+  undoStack.push({ f, existed: ex, content: ex ? fs.readFileSync(f, 'utf8') : null });
+  if (undoStack.length > 50) undoStack.shift();
+}
 export function undo() {
   const s = undoStack.pop(); if (!s) return null;
   if (s.existed) fs.writeFileSync(s.f, s.content); else { try { fs.unlinkSync(s.f); } catch {} }
@@ -24,7 +32,16 @@ export function expandMentions(text) {
   const att = []; let extra = ''; const seen = new Set();
   for (const m of text.matchAll(/(?:^|\s)@([\w.\/~-]+)/g)) {
     const p = P(m[1]); if (seen.has(p)) continue; seen.add(p);
-    try { const st = fs.statSync(p); if (st.isFile() && st.size < 100000) { const c = fs.readFileSync(p, 'utf8'); att.push(`${m[1]} (${c.split('\n').length} lines)`); extra += `\n\n<file path="${m[1]}">\n${c}\n</file>`; } } catch {}
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile() && st.size < 100000) {
+        const raw = fs.readFileSync(p);
+        if (isBinary(raw)) { att.push(`${m[1]} (skipped binary)`); continue; }
+        const c = raw.toString('utf8');
+        att.push(`${m[1]} (${c.split('\n').length} lines)`);
+        extra += `\n\n<file path="${m[1]}">\n${c}\n</file>`;
+      }
+    } catch {}
   }
   return { text: text + extra, attached: att };
 }
@@ -43,15 +60,27 @@ export const TOOLS = [
 
 export function run(cmd, args, signal, timeout = 120) {
   return new Promise(res => {
-    const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (signal && signal.aborted) { res({ ok: false, code: 130, text: '[aborted]' }); return; }
+    let done = false;
+    const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     let buf = '';
     const add = d => { buf += d; if (buf.length > 2e6) buf = buf.slice(-1e6); };
     p.stdout.on('data', add); p.stderr.on('data', add);
-    const kill = () => { try { p.kill('SIGKILL'); } catch {} };
+    const kill = () => {
+      try { if (process.platform !== 'win32' && p.pid) process.kill(-p.pid, 'SIGKILL'); else p.kill('SIGKILL'); }
+      catch { try { p.kill('SIGKILL'); } catch {} }
+    };
+    const finish = r => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      if (signal) signal.removeEventListener('abort', kill);
+      res(r);
+    };
     const t = setTimeout(() => { kill(); buf += '\n[timeout]'; }, timeout * 1000);
-    signal.addEventListener('abort', kill, { once: true });
-    p.on('error', e => { clearTimeout(t); res({ ok: false, text: 'Error: ' + e.message }); });
-    p.on('close', code => { clearTimeout(t); res({ ok: code === 0, code, text: cap(buf) }); });
+    if (signal) signal.addEventListener('abort', kill, { once: true });
+    p.on('error', e => finish({ ok: false, text: 'Error: ' + e.message }));
+    p.on('close', code => finish({ ok: code === 0, code, text: cap(buf) }));
   });
 }
 
@@ -65,26 +94,84 @@ function globRe(g) {
   }
   return new RegExp('^' + r + '$');
 }
-function walk(root, re, acc, rel = '') {
-  if (acc.length >= 300) return;
+function walk(root, re, acc, rel = '', max = 300) {
+  if (acc.length >= max) return;
   let ents; try { ents = fs.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { return; }
   for (const e of ents) {
+    if (acc.length >= max) return;
     if (e.name === '.git' || e.name === 'node_modules') continue;
     const r = rel ? rel + '/' + e.name : e.name;
-    if (e.isDirectory()) walk(root, re, acc, r); else if (re.test(r)) acc.push(r);
+    if (e.isDirectory()) walk(root, re, acc, r, max); else if (re.test(r)) acc.push(r);
   }
 }
 
-function fetchText(url, depth = 0) {
+function pureGrep(pattern, targetPath, include, signal) {
+  const re = new RegExp(pattern, 'i');
+  const base = P(targetPath || '.');
+  const incRe = include ? globRe(include) : null;
+  const files = [];
+  const st = fs.statSync(base);
+  if (st.isFile()) files.push(base);
+  else {
+    const rels = [];
+    walk(base, /.*/, rels, '', 2000);
+    for (const r of rels) {
+      if (incRe && !incRe.test(path.basename(r)) && !incRe.test(r)) continue;
+      files.push(path.join(base, r));
+    }
+  }
+  const hits = [];
+  for (const f of files) {
+    if (signal && signal.aborted) break;
+    if (hits.length >= 200) break;
+    let raw; try { const fst = fs.statSync(f); if (fst.size > 2e6) continue; raw = fs.readFileSync(f); } catch { continue; }
+    if (isBinary(raw)) continue;
+    const lines = raw.toString('utf8').split('\n');
+    const rel = st.isFile() ? (targetPath || f) : path.relative(base, f);
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        hits.push(`${rel}:${i + 1}:${lines[i]}`);
+        if (hits.length >= 200) break;
+      }
+    }
+  }
+  return hits.length ? hits.join('\n') : 'no matches';
+}
+
+function fetchText(url, depth = 0, signal = null) {
   return new Promise((resolve, reject) => {
-    const u = new URL(url); const lib = u.protocol === 'http:' ? http : https;
-    const req = lib.get(u, { headers: { 'User-Agent': 'ishcode/0.2', Accept: 'text/html,text/plain,*/*' } }, res => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) { res.resume(); resolve(fetchText(new URL(res.headers.location, u).href, depth + 1)); return; }
+    if (signal && signal.aborted) { reject(new Error('aborted')); return; }
+    let u; try { u = new URL(url); } catch (e) { reject(e); return; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') { reject(new Error('unsupported protocol: ' + u.protocol)); return; }
+    let done = false;
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.get(u, { headers: { 'User-Agent': `ishcode/${VERSION}`, Accept: 'text/html,text/plain,*/*' } });
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (err) reject(err); else resolve(val);
+    };
+    const onAbort = () => { req.destroy(); finish(new Error('aborted')); };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    req.setTimeout(20000, () => { req.destroy(); finish(new Error('timeout')); });
+    req.on('error', err => finish(err));
+    req.on('response', res => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
+        res.resume();
+        if (signal) signal.removeEventListener('abort', onAbort);
+        done = true;
+        resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
+        return;
+      }
       let b = ''; res.setEncoding('utf8');
-      res.on('data', d => { b += d; if (b.length > 2e6) req.destroy(); });
-      res.on('end', () => resolve({ status: res.statusCode, body: b })); res.on('error', reject);
+      res.on('data', d => {
+        b += d;
+        if (b.length > 2e6) { const body = b.slice(0, 2e6); res.destroy(); finish(null, { status: res.statusCode, body }); }
+      });
+      res.on('end', () => finish(null, { status: res.statusCode, body: b }));
+      res.on('error', err => finish(err));
     });
-    req.on('error', reject); req.setTimeout(20000, () => req.destroy(new Error('timeout')));
   });
 }
 const htmlText = b => /<html|<body|<!doctype/i.test(b)
@@ -102,7 +189,7 @@ export async function execTool(name, a, signal) {
         const lines = fs.readFileSync(f, 'utf8').split('\n').slice(off - 1, off - 1 + lim);
         return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}\t${l}`).join('\n'), 30000) };
       }
-      case 'write': { const f = P(a.path); const had = fs.existsSync(f); const old = had ? fs.readFileSync(f, 'utf8') : ''; snap(f); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, a.content); return { ok: true, text: `wrote ${a.content.length} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split('\n'), at: 1, isNew: true } }; }
+      case 'write': { const f = P(a.path); const had = fs.existsSync(f); const old = had ? fs.readFileSync(f, 'utf8') : ''; snap(f); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, a.content); return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split('\n'), at: 1, isNew: true } }; }
       case 'edit': {
         const f = P(a.path); const t = fs.readFileSync(f, 'utf8');
         const n = a.old_string ? t.split(a.old_string).length - 1 : 0;
@@ -113,15 +200,8 @@ export async function execTool(name, a, signal) {
         return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? 's' : ''})`, diff: d };
       }
       case 'glob': { const acc = []; walk(P(a.path || '.'), globRe(a.pattern), acc); return { ok: true, text: acc.join('\n') || 'no matches' }; }
-      case 'grep': {
-        const args = ['-rnEI', '--exclude-dir=.git', '--exclude-dir=node_modules'];
-        if (a.include) args.push('--include=' + a.include);
-        args.push('-e', a.pattern, a.path || '.');
-        const r = await run('grep', args, signal, 60);
-        if (r.code === 1) return { ok: true, text: 'no matches' };
-        return { ok: r.ok, text: r.text.split('\n').slice(0, 200).join('\n') };
-      }
-      case 'webfetch': { const r = await fetchText(a.url); return { ok: r.status < 400, text: cap(`[${r.status}]\n` + htmlText(r.body), 15000) }; }
+      case 'grep': { return { ok: true, text: pureGrep(a.pattern, a.path, a.include, signal) }; }
+      case 'webfetch': { const r = await fetchText(a.url, 0, signal); return { ok: r.status < 400, text: cap(`[${r.status}]\n` + htmlText(r.body), 15000) }; }
       default: return { ok: false, text: 'Error: unknown tool ' + name };
     }
   } catch (e) { return { ok: false, text: 'Error: ' + e.message }; }

@@ -28,7 +28,13 @@ function persist(k, v) {
   cfg[k] = v;
   fileCfg[k] = v;
   fs.mkdirSync(CFG_DIR, { recursive: true });
-  fs.writeFileSync(CFG_FILE, JSON.stringify(fileCfg, null, 2), { mode: 384 });
+  const tmp = `${CFG_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 384 });
+  fs.renameSync(tmp, CFG_FILE);
+  try {
+    fs.chmodSync(CFG_FILE, 384);
+  } catch {
+  }
 }
 var state = { session: null, rl: null, lastCtx: 0, ctxMax: 0 };
 
@@ -67,7 +73,11 @@ var fence = false;
 var resetFence = () => {
   fence = false;
 };
-var inline = (s) => s.replace(/`([^`]+)`/g, (_, x) => green(x)).replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x)));
+var inline = (s) => {
+  const spans = [];
+  const safe = s.replace(/`([^`]+)`/g, (_, x) => `\0C${spans.push(green(x)) - 1}\0`);
+  return safe.replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x))).replace(/\0C(\d+)\0/g, (_, i) => spans[i]);
+};
 function mdLine(line) {
   if (/^\s*```/.test(line)) {
     fence = !fence;
@@ -100,6 +110,11 @@ import http from "node:http";
 import https from "node:https";
 function chatStream(body, signal, onChunk) {
   return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    let done = false;
     const u = new URL(cfg.baseURL.replace(/\/$/, "") + "/chat/completions");
     const lib = u.protocol === "http:" ? http : https;
     const data = JSON.stringify(body);
@@ -108,65 +123,103 @@ function chatStream(body, signal, onChunk) {
       port: u.port || (u.protocol === "http:" ? 80 : 443),
       path: u.pathname + u.search,
       method: "POST",
-      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data), Authorization: "Bearer " + cfg.apiKey, "HTTP-Referer": "https://github.com/ishcode", "X-Title": "ishcode" }
-    }, (res) => {
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data), Authorization: "Bearer " + cfg.apiKey, "HTTP-Referer": "https://github.com/xenxaarn/ishcode", "X-Title": "ishcode" }
+    });
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = () => {
+      req.destroy();
+      finish(new Error("aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    req.setTimeout(6e4, () => {
+      req.destroy();
+      finish(new Error("timeout"));
+    });
+    req.on("error", (err) => finish(err));
+    req.on("response", (res) => {
       if (res.statusCode >= 400) {
         let b = "";
+        res.setEncoding("utf8");
         res.on("data", (d) => b += d);
-        res.on("end", () => reject(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
+        res.on("end", () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
+        res.on("error", (err) => finish(err));
         return;
       }
       let buf = "";
       res.setEncoding("utf8");
+      const handleLine = (raw) => {
+        const line = raw.trim();
+        if (!line.startsWith("data:")) return;
+        const p = line.slice(5).trim();
+        if (p === "[DONE]") return;
+        let j;
+        try {
+          j = JSON.parse(p);
+        } catch {
+          return;
+        }
+        try {
+          onChunk(j);
+        } catch (e) {
+          req.destroy();
+          finish(e);
+        }
+      };
       res.on("data", (d) => {
         buf += d;
         let i;
         while ((i = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, i).trim();
+          const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
-          if (!line.startsWith("data:")) continue;
-          const p = line.slice(5).trim();
-          if (p === "[DONE]") continue;
-          let j;
-          try {
-            j = JSON.parse(p);
-          } catch {
-            continue;
-          }
-          try {
-            onChunk(j);
-          } catch (e) {
-            req.destroy();
-            reject(e);
-            return;
-          }
+          handleLine(line);
+          if (done) return;
         }
       });
-      res.on("end", resolve);
-      res.on("error", reject);
+      res.on("end", () => {
+        if (buf.trim()) handleLine(buf);
+        finish();
+      });
+      res.on("error", (err) => finish(err));
+      res.on("close", () => {
+        if (!done) finish(new Error("stream closed prematurely"));
+      });
     });
-    req.on("error", reject);
-    if (signal) signal.addEventListener("abort", () => {
-      req.destroy();
-      reject(new Error("aborted"));
-    }, { once: true });
     req.write(data);
     req.end();
   });
 }
 var modelsCache = null;
+var modelsCacheBase = "";
 function getModels() {
-  if (modelsCache) return Promise.resolve(modelsCache);
+  const base = cfg.baseURL.replace(/\/$/, "");
+  if (modelsCache && modelsCacheBase === base) return Promise.resolve(modelsCache);
   return new Promise((resolve, reject) => {
-    const u = new URL(cfg.baseURL.replace(/\/$/, "") + "/models");
+    const u = new URL(base + "/models");
     const lib = u.protocol === "http:" ? http : https;
     const req = lib.get(u, { headers: { Authorization: "Bearer " + cfg.apiKey } }, (res) => {
       let b = "";
       res.setEncoding("utf8");
       res.on("data", (d) => b += d);
+      res.on("error", reject);
       res.on("end", () => {
+        if (res.statusCode >= 400) {
+          reject(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`));
+          return;
+        }
         try {
-          modelsCache = JSON.parse(b).data || [];
+          const parsed = JSON.parse(b);
+          if (!Array.isArray(parsed.data)) {
+            reject(new Error("invalid models response"));
+            return;
+          }
+          modelsCache = parsed.data;
+          modelsCacheBase = base;
           resolve(modelsCache);
         } catch (e) {
           reject(e);
@@ -197,13 +250,28 @@ function saveSession() {
   if (!s || !s.messages.length) return;
   try {
     fs2.mkdirSync(SESS_DIR, { recursive: true });
-    fs2.writeFileSync(path2.join(SESS_DIR, s.id + ".json"), JSON.stringify(s));
+    const dest = path2.join(SESS_DIR, s.id + ".json");
+    const tmp = `${dest}.${process.pid}.tmp`;
+    fs2.writeFileSync(tmp, JSON.stringify(s));
+    fs2.renameSync(tmp, dest);
   } catch {
   }
 }
 function listSessions() {
   try {
-    return fs2.readdirSync(SESS_DIR).filter((f) => f.endsWith(".json")).map((f) => ({ f, t: fs2.statSync(path2.join(SESS_DIR, f)).mtimeMs })).sort((a, b) => b.t - a.t).slice(0, 10).map((x) => JSON.parse(fs2.readFileSync(path2.join(SESS_DIR, x.f), "utf8")));
+    return fs2.readdirSync(SESS_DIR).filter((f) => f.endsWith(".json")).map((f) => {
+      try {
+        return { f, t: fs2.statSync(path2.join(SESS_DIR, f)).mtimeMs };
+      } catch {
+        return null;
+      }
+    }).filter(Boolean).sort((a, b) => b.t - a.t).slice(0, 10).map((x) => {
+      try {
+        return JSON.parse(fs2.readFileSync(path2.join(SESS_DIR, x.f), "utf8"));
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
   } catch {
     return [];
   }
@@ -220,9 +288,17 @@ import https2 from "node:https";
 import { spawn } from "node:child_process";
 var P = (p) => path3.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
 var cap = (s, n = 2e4) => s.length > n ? s.slice(0, n / 2) + "\n...[truncated]...\n" + s.slice(-n / 2) : s;
+var isBinary = (buf) => buf.subarray(0, 512).includes(0);
 var undoStack = [];
 function snap(f) {
   const ex = fs3.existsSync(f);
+  if (ex) {
+    try {
+      if (fs3.statSync(f).size > 1e6) return;
+    } catch {
+      return;
+    }
+  }
   undoStack.push({ f, existed: ex, content: ex ? fs3.readFileSync(f, "utf8") : null });
   if (undoStack.length > 50) undoStack.shift();
 }
@@ -257,7 +333,12 @@ function expandMentions(text) {
     try {
       const st = fs3.statSync(p);
       if (st.isFile() && st.size < 1e5) {
-        const c = fs3.readFileSync(p, "utf8");
+        const raw = fs3.readFileSync(p);
+        if (isBinary(raw)) {
+          att.push(`${m[1]} (skipped binary)`);
+          continue;
+        }
+        const c = raw.toString("utf8");
         att.push(`${m[1]} (${c.split("\n").length} lines)`);
         extra += `
 
@@ -284,7 +365,12 @@ var TOOLS = [
 ];
 function run(cmd, args, signal, timeout = 120) {
   return new Promise((res) => {
-    const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    if (signal && signal.aborted) {
+      res({ ok: false, code: 130, text: "[aborted]" });
+      return;
+    }
+    let done = false;
+    const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
     let buf = "";
     const add = (d) => {
       buf += d;
@@ -294,23 +380,29 @@ function run(cmd, args, signal, timeout = 120) {
     p.stderr.on("data", add);
     const kill = () => {
       try {
-        p.kill("SIGKILL");
+        if (process.platform !== "win32" && p.pid) process.kill(-p.pid, "SIGKILL");
+        else p.kill("SIGKILL");
       } catch {
+        try {
+          p.kill("SIGKILL");
+        } catch {
+        }
       }
+    };
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      if (signal) signal.removeEventListener("abort", kill);
+      res(r);
     };
     const t = setTimeout(() => {
       kill();
       buf += "\n[timeout]";
     }, timeout * 1e3);
-    signal.addEventListener("abort", kill, { once: true });
-    p.on("error", (e) => {
-      clearTimeout(t);
-      res({ ok: false, text: "Error: " + e.message });
-    });
-    p.on("close", (code) => {
-      clearTimeout(t);
-      res({ ok: code === 0, code, text: cap(buf) });
-    });
+    if (signal) signal.addEventListener("abort", kill, { once: true });
+    p.on("error", (e) => finish({ ok: false, text: "Error: " + e.message }));
+    p.on("close", (code) => finish({ ok: code === 0, code, text: cap(buf) }));
   });
 }
 function globRe(g) {
@@ -330,8 +422,8 @@ function globRe(g) {
   }
   return new RegExp("^" + r + "$");
 }
-function walk(root, re, acc, rel = "") {
-  if (acc.length >= 300) return;
+function walk(root, re, acc, rel = "", max = 300) {
+  if (acc.length >= max) return;
   let ents;
   try {
     ents = fs3.readdirSync(path3.join(root, rel), { withFileTypes: true });
@@ -339,33 +431,110 @@ function walk(root, re, acc, rel = "") {
     return;
   }
   for (const e of ents) {
+    if (acc.length >= max) return;
     if (e.name === ".git" || e.name === "node_modules") continue;
     const r = rel ? rel + "/" + e.name : e.name;
-    if (e.isDirectory()) walk(root, re, acc, r);
+    if (e.isDirectory()) walk(root, re, acc, r, max);
     else if (re.test(r)) acc.push(r);
   }
 }
-function fetchText(url, depth = 0) {
+function pureGrep(pattern, targetPath, include, signal) {
+  const re = new RegExp(pattern, "i");
+  const base = P(targetPath || ".");
+  const incRe = include ? globRe(include) : null;
+  const files = [];
+  const st = fs3.statSync(base);
+  if (st.isFile()) files.push(base);
+  else {
+    const rels = [];
+    walk(base, /.*/, rels, "", 2e3);
+    for (const r of rels) {
+      if (incRe && !incRe.test(path3.basename(r)) && !incRe.test(r)) continue;
+      files.push(path3.join(base, r));
+    }
+  }
+  const hits = [];
+  for (const f of files) {
+    if (signal && signal.aborted) break;
+    if (hits.length >= 200) break;
+    let raw;
+    try {
+      const fst = fs3.statSync(f);
+      if (fst.size > 2e6) continue;
+      raw = fs3.readFileSync(f);
+    } catch {
+      continue;
+    }
+    if (isBinary(raw)) continue;
+    const lines = raw.toString("utf8").split("\n");
+    const rel = st.isFile() ? targetPath || f : path3.relative(base, f);
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        hits.push(`${rel}:${i + 1}:${lines[i]}`);
+        if (hits.length >= 200) break;
+      }
+    }
+  }
+  return hits.length ? hits.join("\n") : "no matches";
+}
+function fetchText(url, depth = 0, signal = null) {
   return new Promise((resolve, reject) => {
-    const u = new URL(url);
+    if (signal && signal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    let u;
+    try {
+      u = new URL(url);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      reject(new Error("unsupported protocol: " + u.protocol));
+      return;
+    }
+    let done = false;
     const lib = u.protocol === "http:" ? http2 : https2;
-    const req = lib.get(u, { headers: { "User-Agent": "ishcode/0.2", Accept: "text/html,text/plain,*/*" } }, (res) => {
+    const req = lib.get(u, { headers: { "User-Agent": `ishcode/${VERSION}`, Accept: "text/html,text/plain,*/*" } });
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const onAbort = () => {
+      req.destroy();
+      finish(new Error("aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    req.setTimeout(2e4, () => {
+      req.destroy();
+      finish(new Error("timeout"));
+    });
+    req.on("error", (err) => finish(err));
+    req.on("response", (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
         res.resume();
-        resolve(fetchText(new URL(res.headers.location, u).href, depth + 1));
+        if (signal) signal.removeEventListener("abort", onAbort);
+        done = true;
+        resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
         return;
       }
       let b = "";
       res.setEncoding("utf8");
       res.on("data", (d) => {
         b += d;
-        if (b.length > 2e6) req.destroy();
+        if (b.length > 2e6) {
+          const body = b.slice(0, 2e6);
+          res.destroy();
+          finish(null, { status: res.statusCode, body });
+        }
       });
-      res.on("end", () => resolve({ status: res.statusCode, body: b }));
-      res.on("error", reject);
+      res.on("end", () => finish(null, { status: res.statusCode, body: b }));
+      res.on("error", (err) => finish(err));
     });
-    req.on("error", reject);
-    req.setTimeout(2e4, () => req.destroy(new Error("timeout")));
   });
 }
 var htmlText = (b) => /<html|<body|<!doctype/i.test(b) ? b.replace(/<(script|style)[\s\S]*?<\/\1>/gi, "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim() : b;
@@ -391,7 +560,7 @@ async function execTool(name, a, signal) {
         snap(f);
         fs3.mkdirSync(path3.dirname(f), { recursive: true });
         fs3.writeFileSync(f, a.content);
-        return { ok: true, text: `wrote ${a.content.length} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split("\n"), at: 1, isNew: true } };
+        return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split("\n"), at: 1, isNew: true } };
       }
       case "edit": {
         const f = P(a.path);
@@ -411,15 +580,10 @@ async function execTool(name, a, signal) {
         return { ok: true, text: acc.join("\n") || "no matches" };
       }
       case "grep": {
-        const args = ["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules"];
-        if (a.include) args.push("--include=" + a.include);
-        args.push("-e", a.pattern, a.path || ".");
-        const r = await run("grep", args, signal, 60);
-        if (r.code === 1) return { ok: true, text: "no matches" };
-        return { ok: r.ok, text: r.text.split("\n").slice(0, 200).join("\n") };
+        return { ok: true, text: pureGrep(a.pattern, a.path, a.include, signal) };
       }
       case "webfetch": {
-        const r = await fetchText(a.url);
+        const r = await fetchText(a.url, 0, signal);
         return { ok: r.status < 400, text: cap(`[${r.status}]
 ` + htmlText(r.body), 15e3) };
       }
@@ -433,7 +597,33 @@ async function execTool(name, a, signal) {
 var toolLabel = (n, a) => ({ bash: a.command, read: a.path, write: a.path, edit: a.path, glob: a.pattern, grep: a.pattern + (a.path ? " " + a.path : ""), webfetch: a.url })[n] || "";
 
 // src/agent.mjs
-var ask = (q) => new Promise((r) => state.rl.question(q, r));
+var ask = (q, signal) => new Promise((resolve, reject) => {
+  if (signal && signal.aborted) {
+    reject(new Error("aborted"));
+    return;
+  }
+  const onAbort = () => reject(new Error("aborted"));
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  state.rl.question(q, { signal }, (ans) => {
+    if (signal) signal.removeEventListener("abort", onAbort);
+    resolve(ans);
+  });
+});
+var abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal && signal.aborted) {
+    reject(new Error("aborted"));
+    return;
+  }
+  const onAbort = () => {
+    clearTimeout(t);
+    reject(new Error("aborted"));
+  };
+  const t = setTimeout(() => {
+    if (signal) signal.removeEventListener("abort", onAbort);
+    resolve();
+  }, ms);
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+});
 var shortModel = () => cfg.model.split("/").pop();
 function system() {
   let s = `You are ishcode, a terse terminal coding agent. You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.`;
@@ -452,7 +642,7 @@ function system() {
 function buildMessages() {
   const m = state.session.messages;
   const n = m.length;
-  return m.map((x, i) => x.role === "tool" && i < n - 8 && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + "\n...[old output trimmed]" } : x);
+  return m.map((x, i) => x.role === "tool" && i < n - 8 && typeof x.content === "string" && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + "\n...[old output trimmed]" } : x);
 }
 async function compact(signal) {
   const m = state.session.messages;
@@ -465,6 +655,7 @@ async function compact(signal) {
     { role: "system", content: "Summarize this coding-session transcript for your own future context. Keep goals, decisions, files touched, commands run, current state and open TODOs. Dense, under 400 words." },
     { role: "user", content: transcript }
   ] }, signal, (j) => {
+    if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
     const d = j.choices && j.choices[0] && j.choices[0].delta;
     if (d && d.content) summary += d.content;
   });
@@ -521,7 +712,7 @@ async function runTurn(signal) {
             }
           }
           for (const tc of d.tool_calls || []) {
-            const k = tc.index || 0;
+            const k = tc.index != null ? tc.index : tc.id ? calls.length : Math.max(0, calls.length - 1);
             const c = calls[k] || (calls[k] = { id: "", name: "", args: "" });
             if (tc.id) c.id = tc.id;
             if (tc.function && tc.function.name) c.name += tc.function.name;
@@ -532,7 +723,7 @@ async function runTurn(signal) {
       } catch (e) {
         spinStop();
         if (attempt < 2 && !shown && /^HTTP (429|5)/.test(e.message)) {
-          await new Promise((r) => setTimeout(r, 2e3 * (attempt + 1)));
+          await abortableSleep(2e3 * (attempt + 1), signal);
           continue;
         }
         throw e;
@@ -560,17 +751,22 @@ async function runTurn(signal) {
         msgs.push({ role: "tool", tool_call_id: id, content: "aborted by user" });
         continue;
       }
-      let a = {};
+      let a = {}, parseErr = null;
       try {
         a = JSON.parse(c.args || "{}");
-      } catch {
+      } catch (e) {
+        parseErr = e;
       }
       out(` ${dim("\u25B8")} ${amber(c.name)} ${dim(toolLabel(c.name, a).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6)))}
 `);
       let r;
-      if (cfg.permission === "ask" && state.rl && ["bash", "write", "edit"].includes(c.name)) {
-        const ans = (await ask(` ${amber("allow?")} ${dim("[Y/n]")} `)).trim().toLowerCase();
-        if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+      if (parseErr) r = { ok: false, text: "Error: invalid JSON arguments: " + parseErr.message };
+      else if (cfg.permission === "ask" && ["bash", "write", "edit"].includes(c.name)) {
+        if (!state.rl) r = { ok: false, text: "Permission denied: non-interactive mode with permission=ask" };
+        else {
+          const ans = (await ask(` ${amber("allow?")} ${dim("[Y/n]")} `, signal)).trim().toLowerCase();
+          if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+        }
       }
       if (!r) {
         spinStart("running");
@@ -670,6 +866,10 @@ async function command(line) {
       case "effort":
         if (["low", "medium", "high"].includes(arg)) persist("effort", arg);
         else if (arg === "off") persist("effort", "");
+        else if (arg) {
+          say(red("usage: /effort low|medium|high|off"));
+          break;
+        }
         say(`effort: ${cfg.effort || "default"}`);
         break;
       case "perm":
@@ -815,7 +1015,7 @@ env: OPENROUTER_API_KEY, ISHCODE_BASE
     const lines = pend;
     pend = [];
     if (!lines.length) return;
-    if (process.stdin.isTTY) {
+    if (process.stdin.isTTY && process.stdout.isTTY) {
       let rows = 0;
       lines.forEach((l, i) => {
         rows += Math.max(1, Math.ceil(((i ? 0 : 2) + l.length) / cols()));
@@ -827,10 +1027,12 @@ env: OPENROUTER_API_KEY, ISHCODE_BASE
       showPrompt();
       return;
     }
-    try {
-      fs5.mkdirSync(path4.dirname(HIST_FILE), { recursive: true });
-      fs5.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n");
-    } catch {
+    if (!/^\/key(\s|$)/.test(line)) {
+      try {
+        fs5.mkdirSync(path4.dirname(HIST_FILE), { recursive: true });
+        fs5.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
+      } catch {
+      }
     }
     let send = line;
     if (line === "/init") send = INIT;
