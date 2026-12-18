@@ -48,12 +48,20 @@ function persist(k, v) {
   cfg[k] = v;
   fileCfg[k] = v;
   fs.mkdirSync(CFG_DIR, { recursive: true });
-  const tmp = `${CFG_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 384 });
-  fs.renameSync(tmp, CFG_FILE);
+  const tmp = `${CFG_FILE}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs.chmodSync(CFG_FILE, 384);
-  } catch {
+    fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 384 });
+    fs.renameSync(tmp, CFG_FILE);
+    try {
+      fs.chmodSync(CFG_FILE, 384);
+    } catch {
+    }
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+    }
+    throw e;
   }
 }
 var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0 };
@@ -304,7 +312,7 @@ function openaiStream(body, signal, onChunk) {
       port: u.port || (u.protocol === "http:" ? 80 : 443),
       path: u.pathname + u.search,
       method: "POST",
-      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data), Authorization: "Bearer " + cfg.apiKey, "HTTP-Referer": "https://github.com/xenxaarn/ishcode", "X-Title": "ishcode" }
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data), Authorization: "Bearer " + activeKey(), "HTTP-Referer": "https://github.com/xenxaarn/ishcode", "X-Title": "ishcode" }
     });
     const { finish, isDone } = wire(req, {
       signal,
@@ -382,7 +390,7 @@ function getModels() {
   return new Promise((resolve, reject) => {
     const u = new URL(base + "/models");
     const lib = u.protocol === "http:" ? http : https;
-    const req = lib.get(u, { headers: { Authorization: "Bearer " + cfg.apiKey } }, (res) => {
+    const req = lib.get(u, { headers: { Authorization: "Bearer " + activeKey() } }, (res) => {
       let b = "";
       res.setEncoding("utf8");
       res.on("data", (d) => b += d);
@@ -431,9 +439,17 @@ function saveSession() {
   try {
     fs2.mkdirSync(SESS_DIR, { recursive: true });
     const dest = path2.join(SESS_DIR, s.id + ".json");
-    const tmp = `${dest}.${process.pid}.tmp`;
-    fs2.writeFileSync(tmp, JSON.stringify(s));
-    fs2.renameSync(tmp, dest);
+    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs2.writeFileSync(tmp, JSON.stringify(s));
+      fs2.renameSync(tmp, dest);
+    } catch (e) {
+      try {
+        fs2.unlinkSync(tmp);
+      } catch {
+      }
+      throw e;
+    }
   } catch {
   }
 }
@@ -724,6 +740,7 @@ async function execTool(name, a, signal) {
         return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}	${l}`).join("\n"), 3e4) };
       }
       case "write": {
+        if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
         const f = P(a.path);
         const had = fs3.existsSync(f);
         const old = had ? fs3.readFileSync(f, "utf8") : "";
@@ -733,6 +750,7 @@ async function execTool(name, a, signal) {
         return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split("\n"), at: 1, isNew: true } };
       }
       case "edit": {
+        if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
         const f = P(a.path);
         const t = fs3.readFileSync(f, "utf8");
         const n = a.old_string ? t.split(a.old_string).length - 1 : 0;
@@ -922,7 +940,7 @@ async function runTurn(signal) {
     const ids = msgs[msgs.length - 1].tool_calls.map((t) => t.id);
     for (let i = 0; i < real.length; i++) {
       const c = real[i], id = ids[i];
-      if (signal.aborted) {
+      if (signal && signal.aborted) {
         msgs.push({ role: "tool", tool_call_id: id, content: "aborted by user" });
         continue;
       }
@@ -973,7 +991,7 @@ async function runTurn(signal) {
       }
       msgs.push({ role: "tool", tool_call_id: id, content: r.text || "(no output)" });
     }
-    if (signal.aborted) throw new Error("aborted");
+    if (signal && signal.aborted) throw new Error("aborted");
   }
   out(`
  ${dim("stopped after 40 steps")}

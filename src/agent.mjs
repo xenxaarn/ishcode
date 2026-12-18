@@ -110,7 +110,7 @@ export async function runTurn(signal) {
     const ids = msgs[msgs.length - 1].tool_calls.map(t => t.id);
     for (let i = 0; i < real.length; i++) {
       const c = real[i], id = ids[i];
-      if (signal.aborted) { msgs.push({ role: 'tool', tool_call_id: id, content: 'aborted by user' }); continue; }
+      if (signal && signal.aborted) { msgs.push({ role: 'tool', tool_call_id: id, content: 'aborted by user' }); continue; }
       let a = {}, parseErr = null;
       try { a = JSON.parse(c.args || '{}'); } catch (e) { parseErr = e; }
       const label = toolLabel(c.name, a).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
@@ -142,7 +142,7 @@ export async function runTurn(signal) {
       }
       msgs.push({ role: 'tool', tool_call_id: id, content: r.text || '(no output)' });
     }
-    if (signal.aborted) throw new Error('aborted');
+    if (signal && signal.aborted) throw new Error('aborted');
   }
   out(`\n ${dim('stopped after 40 steps')}\n`);
 }

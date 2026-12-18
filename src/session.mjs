@@ -7,9 +7,14 @@ export function saveSession() {
   try {
     fs.mkdirSync(SESS_DIR, { recursive: true });
     const dest = path.join(SESS_DIR, s.id + '.json');
-    const tmp = `${dest}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(s));
-    fs.renameSync(tmp, dest);
+    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(s));
+      fs.renameSync(tmp, dest);
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
   } catch {}
 }
 export function listSessions() {

@@ -188,8 +188,9 @@ export async function execTool(name, a, signal) {
         const lines = fs.readFileSync(f, 'utf8').split('\n').slice(off - 1, off - 1 + lim);
         return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}\t${l}`).join('\n'), 30000) };
       }
-      case 'write': { const f = P(a.path); const had = fs.existsSync(f); const old = had ? fs.readFileSync(f, 'utf8') : ''; snap(f); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, a.content); return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split('\n'), at: 1, isNew: true } }; }
+      case 'write': { if (signal && signal.aborted) return { ok: false, text: '[aborted]' }; const f = P(a.path); const had = fs.existsSync(f); const old = had ? fs.readFileSync(f, 'utf8') : ''; snap(f); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, a.content); return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split('\n'), at: 1, isNew: true } }; }
       case 'edit': {
+        if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
         const f = P(a.path); const t = fs.readFileSync(f, 'utf8');
         const n = a.old_string ? t.split(a.old_string).length - 1 : 0;
         if (n === 0) return { ok: false, text: 'Error: old_string not found' };

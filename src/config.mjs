@@ -36,10 +36,15 @@ export function activeKey() {
 export function persist(k, v) {
   cfg[k] = v; fileCfg[k] = v;
   fs.mkdirSync(CFG_DIR, { recursive: true });
-  const tmp = `${CFG_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, CFG_FILE);
-  try { fs.chmodSync(CFG_FILE, 0o600); } catch {}
+  const tmp = `${CFG_FILE}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, CFG_FILE);
+    try { fs.chmodSync(CFG_FILE, 0o600); } catch {}
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
 }
 export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0 };
 export const shortModel = () => (cfg.model || '').split('/').pop();

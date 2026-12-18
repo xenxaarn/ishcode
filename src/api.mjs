@@ -133,7 +133,7 @@ function openaiStream(body, signal, onChunk) {
     const data = JSON.stringify(body);
     const req = lib.request({
       hostname: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path: u.pathname + u.search, method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), Authorization: 'Bearer ' + cfg.apiKey, 'HTTP-Referer': 'https://github.com/xenxaarn/ishcode', 'X-Title': 'ishcode' },
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), Authorization: 'Bearer ' + activeKey(), 'HTTP-Referer': 'https://github.com/xenxaarn/ishcode', 'X-Title': 'ishcode' },
     });
     const { finish, isDone } = wire(req, {
       signal,
@@ -194,7 +194,7 @@ export function getModels() {
   return new Promise((resolve, reject) => {
     const u = new URL(base + '/models');
     const lib = u.protocol === 'http:' ? http : https;
-    const req = lib.get(u, { headers: { Authorization: 'Bearer ' + cfg.apiKey } }, res => {
+    const req = lib.get(u, { headers: { Authorization: 'Bearer ' + activeKey() } }, res => {
       let b = ''; res.setEncoding('utf8'); res.on('data', d => (b += d));
       res.on('error', reject);
       res.on('end', () => {
