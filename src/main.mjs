@@ -108,89 +108,107 @@ async function command(line) {
   const [cmd, ...rest] = line.slice(1).split(/\s+/); const arg = rest.join(' ').trim();
   const say = s => out(' ' + s + '\n');
   try {
-    switch (cmd) {
-      case 'help': out('\n'); HELP.forEach(([c, d]) => say(`${amber(c.padEnd(32))}${dim(d)}`)); break;
-      case 'out': printToolOutput(arg); break;
-      case 'tabs':
-        state.tabs.forEach((s, i) => {
-          const mark = i === state.activeTab ? purple('●') : dim('○');
-          say(`${mark} ${amber(String(i + 1))} ${s.title || '(untitled)'} ${dim('· ' + s.messages.length + ' msgs')}`);
-        });
-        break;
-      case 'tab': {
-        if (!arg || arg === 'list') { await command('/tabs'); break; }
-        if (arg === 'new') {
-          saveSession();
-          const s = newSession();
-          state.tabs.push(s);
-          state.activeTab = state.tabs.length - 1;
-          state.session = s;
-          state.lastCtx = 0;
-          say(green(`opened tab ${state.activeTab + 1}`));
-        } else if (arg === 'next') {
-          switchTab((state.activeTab + 1) % state.tabs.length);
-          say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
-        } else if (arg === 'prev') {
-          switchTab((state.activeTab - 1 + state.tabs.length) % state.tabs.length);
-          say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
-        } else if (arg === 'close') {
-          saveSession();
-          if (state.tabs.length <= 1) { initTabs(); state.lastCtx = 0; say(dim('reset last tab')); }
-          else {
-            state.tabs.splice(state.activeTab, 1);
-            state.activeTab = Math.min(state.activeTab, state.tabs.length - 1);
-            state.session = state.tabs[state.activeTab];
-            state.lastCtx = 0;
-            say(`closed · now on tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
-          }
-        } else {
-          const idx = parseInt(arg, 10) - 1;
-          if (!switchTab(idx)) say(red('no such tab'));
-          else say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length} ${dim(state.session.title || '(untitled)')}`);
-        }
-        break;
-      }
-      case 'provider':
-        if (['auto', 'openai', 'anthropic'].includes(arg)) { persist('provider', arg); await refreshCtx(); }
-        else if (arg) { say(red('usage: /provider auto|openai|anthropic')); break; }
-        say(`provider: ${green(cfg.provider)} ${dim('(active: ' + (isAnthropic() ? 'anthropic' : 'openai') + ')')}`);
-        break;
-      case 'model': if (arg) { persist('model', arg); await refreshCtx(); } say(`model: ${green(cfg.model)}${state.ctxMax ? dim(' · ctx ' + fmtK(state.ctxMax)) : ''}`); break;
-      case 'models': {
-        const all = await getModels(); const f = arg.toLowerCase();
-        const list = all.filter(m => (f === 'free' ? m.id.endsWith(':free') : m.id.toLowerCase().includes(f))).slice(0, 15);
-        if (!list.length) say(dim('no match')); list.forEach(m => say(`${green(m.id)} ${dim(fmtK(m.context_length || 0))}`));
-        break;
-      }
-      case 'key': {
-        const kName = isAnthropic() ? 'anthropicKey' : 'apiKey';
-        const cur = activeKey();
-        if (arg) { persist(kName, arg); say(green(`${kName} saved`)); }
-        else say(cur ? dim(`${kName} set (${cur.slice(0, 8)}...)`) : red(`no ${kName}; use /key <key>`));
-        break;
-      }
-      case 'effort':
-        if (['low', 'medium', 'high'].includes(arg)) persist('effort', arg);
-        else if (arg === 'off') persist('effort', '');
-        else if (arg) { say(red('usage: /effort low|medium|high|off')); break; }
-        say(`effort: ${cfg.effort || 'default'}`);
-        break;
-      case 'perm': persist('permission', cfg.permission === 'auto' ? 'ask' : 'auto'); say(`permissions: ${amber(cfg.permission)}`); break;
-      case 'compact': { spinStart('compacting'); const ok = await compact(new AbortController().signal); spinStop(); say(ok ? green('context compacted') : dim('nothing to compact')); break; }
-      case 'undo': { const r = undo(); say(r ? green('reverted ') + r : dim('nothing to undo')); break; }
-      case 'new': case 'clear': saveSession(); state.session = newSession(); state.tabs[state.activeTab] = state.session; state.lastCtx = 0; say(dim('new session')); break;
-      case 'resume': {
-        const all = listSessions();
-        if (!arg) { if (!all.length) say(dim('no saved sessions')); all.forEach((s, i) => say(`${amber(String(i + 1))} ${s.title || '(untitled)'} ${dim('· ' + s.messages.length + ' msgs · ' + s.cwd)}`)); break; }
-        const s = all[parseInt(arg, 10) - 1];
-        if (!s) { say(red('no such session')); break; }
-        saveSession(); state.session = s; state.tabs[state.activeTab] = s; state.lastCtx = 0; say(`resumed ${green(s.title || s.id)} ${dim('(' + s.messages.length + ' messages)')}`); break;
-      }
-      case 'exit': case 'quit': saveSession(); out('\x1b[?25h\n'); process.exit(0); break;
-      default: say(red('unknown command') + dim(' (try /help or /menu)'));
-    }
+    const h = COMMANDS[cmd];
+    if (!h) { say(red('unknown command') + dim(' (try /help or /menu)')); return; }
+    await h(arg, say);
   } catch (e) { spinStop(); say(red('x ' + e.message)); }
 }
+
+const cmdHelp = (arg, say) => { out('\n'); HELP.forEach(([c, d]) => say(`${amber(c.padEnd(32))}${dim(d)}`)); };
+const cmdOut = (arg, say) => { printToolOutput(arg); };
+const cmdTabs = (arg, say) => {
+  state.tabs.forEach((s, i) => {
+    const mark = i === state.activeTab ? purple('●') : dim('○');
+    say(`${mark} ${amber(String(i + 1))} ${s.title || '(untitled)'} ${dim('· ' + s.messages.length + ' msgs')}`);
+  });
+};
+const cmdTab = async (arg, say) => {
+  if (!arg || arg === 'list') { await command('/tabs'); return; }
+  if (arg === 'new') {
+    saveSession();
+    const s = newSession();
+    state.tabs.push(s);
+    state.activeTab = state.tabs.length - 1;
+    state.session = s;
+    state.lastCtx = 0;
+    say(green(`opened tab ${state.activeTab + 1}`));
+  } else if (arg === 'next') {
+    switchTab((state.activeTab + 1) % state.tabs.length);
+    say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
+  } else if (arg === 'prev') {
+    switchTab((state.activeTab - 1 + state.tabs.length) % state.tabs.length);
+    say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
+  } else if (arg === 'close') {
+    saveSession();
+    if (state.tabs.length <= 1) { initTabs(); state.lastCtx = 0; say(dim('reset last tab')); }
+    else {
+      state.tabs.splice(state.activeTab, 1);
+      state.activeTab = Math.min(state.activeTab, state.tabs.length - 1);
+      state.session = state.tabs[state.activeTab];
+      state.lastCtx = 0;
+      say(`closed · now on tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
+    }
+  } else {
+    const idx = parseInt(arg, 10) - 1;
+    if (!switchTab(idx)) say(red('no such tab'));
+    else say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length} ${dim(state.session.title || '(untitled)')}`);
+  }
+};
+const cmdProvider = async (arg, say) => {
+  if (['auto', 'openai', 'anthropic'].includes(arg)) { persist('provider', arg); await refreshCtx(); }
+  else if (arg) { say(red('usage: /provider auto|openai|anthropic')); return; }
+  say(`provider: ${green(cfg.provider)} ${dim('(active: ' + (isAnthropic() ? 'anthropic' : 'openai') + ')')}`);
+};
+const cmdModel = async (arg, say) => { if (arg) { persist('model', arg); await refreshCtx(); } say(`model: ${green(cfg.model)}${state.ctxMax ? dim(' · ctx ' + fmtK(state.ctxMax)) : ''}`); };
+const cmdModels = async (arg, say) => {
+  const all = await getModels(); const f = arg.toLowerCase();
+  const list = all.filter(m => (f === 'free' ? m.id.endsWith(':free') : m.id.toLowerCase().includes(f))).slice(0, 15);
+  if (!list.length) say(dim('no match')); list.forEach(m => say(`${green(m.id)} ${dim(fmtK(m.context_length || 0))}`));
+};
+const cmdKey = (arg, say) => {
+  const kName = isAnthropic() ? 'anthropicKey' : 'apiKey';
+  const cur = activeKey();
+  if (arg) { persist(kName, arg); say(green(`${kName} saved`)); }
+  else say(cur ? dim(`${kName} set (${cur.slice(0, 8)}...)`) : red(`no ${kName}; use /key <key>`));
+};
+const cmdEffort = (arg, say) => {
+  if (['low', 'medium', 'high'].includes(arg)) persist('effort', arg);
+  else if (arg === 'off') persist('effort', '');
+  else if (arg) { say(red('usage: /effort low|medium|high|off')); return; }
+  say(`effort: ${cfg.effort || 'default'}`);
+};
+const cmdPerm = (arg, say) => { persist('permission', cfg.permission === 'auto' ? 'ask' : 'auto'); say(`permissions: ${amber(cfg.permission)}`); };
+const cmdCompact = async (arg, say) => { spinStart('compacting'); const ok = await compact(new AbortController().signal); spinStop(); say(ok ? green('context compacted') : dim('nothing to compact')); };
+const cmdUndo = (arg, say) => { const r = undo(); say(r ? green('reverted ') + r : dim('nothing to undo')); };
+const cmdNew = (arg, say) => { saveSession(); state.session = newSession(); state.tabs[state.activeTab] = state.session; state.lastCtx = 0; say(dim('new session')); };
+const cmdResume = (arg, say) => {
+  const all = listSessions();
+  if (!arg) { if (!all.length) say(dim('no saved sessions')); all.forEach((s, i) => say(`${amber(String(i + 1))} ${s.title || '(untitled)'} ${dim('· ' + s.messages.length + ' msgs · ' + s.cwd)}`)); return; }
+  const s = all[parseInt(arg, 10) - 1];
+  if (!s) { say(red('no such session')); return; }
+  saveSession(); state.session = s; state.tabs[state.activeTab] = s; state.lastCtx = 0; say(`resumed ${green(s.title || s.id)} ${dim('(' + s.messages.length + ' messages)')}`);
+};
+const cmdExit = (arg, say) => { saveSession(); out('\x1b[?25h\n'); process.exit(0); };
+
+const COMMANDS = {
+  help: cmdHelp,
+  out: cmdOut,
+  tabs: cmdTabs,
+  tab: cmdTab,
+  provider: cmdProvider,
+  model: cmdModel,
+  models: cmdModels,
+  key: cmdKey,
+  effort: cmdEffort,
+  perm: cmdPerm,
+  compact: cmdCompact,
+  undo: cmdUndo,
+  new: cmdNew,
+  clear: cmdNew,
+  resume: cmdResume,
+  exit: cmdExit,
+  quit: cmdExit,
+};
 
 async function main() {
   const args = process.argv.slice(2);
