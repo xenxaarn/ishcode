@@ -107,6 +107,26 @@ function walk(root, re, acc, rel = '', max = 300) {
 }
 
 function pureGrep(pattern, targetPath, include, signal) {
+
+function searchFiles(files, { relFor, re, signal }) {
+  const hits = [];
+  for (const f of files) {
+    if (signal && signal.aborted) break;
+    if (hits.length >= 200) break;
+    let raw; try { const fst = fs.statSync(f); if (fst.size > 2e6) continue; raw = fs.readFileSync(f); } catch { continue; }
+    if (isBinary(raw)) continue;
+    const lines = raw.toString('utf8').split('\n');
+    const rel = relFor(f);
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        hits.push(`${rel}:${i + 1}:${lines[i]}`);
+        if (hits.length >= 200) break;
+      }
+    }
+  }
+  return hits.length ? hits.join('\n') : 'no matches';
+}
+
   const re = new RegExp(pattern, 'i');
   const base = P(targetPath || '.');
   const incRe = include ? globRe(include) : null;
@@ -121,22 +141,7 @@ function pureGrep(pattern, targetPath, include, signal) {
       files.push(path.join(base, r));
     }
   }
-  const hits = [];
-  for (const f of files) {
-    if (signal && signal.aborted) break;
-    if (hits.length >= 200) break;
-    let raw; try { const fst = fs.statSync(f); if (fst.size > 2e6) continue; raw = fs.readFileSync(f); } catch { continue; }
-    if (isBinary(raw)) continue;
-    const lines = raw.toString('utf8').split('\n');
-    const rel = st.isFile() ? (targetPath || f) : path.relative(base, f);
-    for (let i = 0; i < lines.length; i++) {
-      if (re.test(lines[i])) {
-        hits.push(`${rel}:${i + 1}:${lines[i]}`);
-        if (hits.length >= 200) break;
-      }
-    }
-  }
-  return hits.length ? hits.join('\n') : 'no matches';
+  return searchFiles(files, { relFor: f => st.isFile() ? (targetPath || f) : path.relative(base, f), re, signal });
 }
 
 function fetchText(url, depth = 0, signal = null) {
