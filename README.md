@@ -77,7 +77,7 @@ If `AGENTS.md` (or `CLAUDE.md`) exists in the working directory, it is added to 
   "baseURL": "https://openrouter.ai/api/v1",
   "model": "deepseek/deepseek-chat-v3.1:free",
   "effort": "",
-  "permission": "auto",
+  "permission": "ask",
   "compactAt": 0.8
 }
 ```
@@ -86,7 +86,7 @@ Environment overrides: `OPENROUTER_API_KEY`, `ISHCODE_BASE` (any OpenAI-compatib
 
 ## Security
 
-**By default, `ishcode` runs the commands the model asks for without confirmation** (`permission: auto`). It can read, write, and delete anything your user can. Use `/perm` to switch to ask mode, and don't point it at directories you can't afford to lose. Your API key is stored in plain text in the config file.
+**By default, `ishcode` asks for confirmation before running `bash`, `write`, or `edit`** (`permission: ask`). Use `/perm` to switch to `auto` mode if you want hands-free execution, and don't point it at directories you can't afford to lose. Your API key is stored in plain text in the config file.
 
 ## Development
 

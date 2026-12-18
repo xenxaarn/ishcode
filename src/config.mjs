@@ -14,7 +14,7 @@ const DEFAULTS = {
   baseURL: 'https://openrouter.ai/api/v1',
   model: 'deepseek/deepseek-chat-v3.1:free',
   effort: '',
-  permission: 'auto',
+  permission: 'ask',
   compactAt: 0.8,
 };
 let fileCfg = {};
