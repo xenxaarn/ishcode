@@ -125,6 +125,29 @@ function spinStop() {
 // src/api.mjs
 import http from "node:http";
 import https from "node:https";
+
+// src/http.mjs
+function wire(req, { signal, timeoutMs = 6e4, settle }) {
+  let done = false;
+  const finish = (err) => {
+    if (done) return;
+    done = true;
+    if (signal) signal.removeEventListener("abort", onAbort);
+    settle(err);
+  };
+  const onAbort = () => {
+    req.destroy();
+    finish(new Error("aborted"));
+  };
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  req.setTimeout(timeoutMs, () => {
+    req.destroy();
+    finish(new Error("timeout"));
+  });
+  return { req, finish };
+}
+
+// src/api.mjs
 function anthropicEndpoint() {
   const base = /anthropic\.com/i.test(cfg.baseURL) || cfg.provider === "anthropic" && cfg.baseURL && !/openrouter\.ai/i.test(cfg.baseURL) ? cfg.baseURL.replace(/\/$/, "") : "https://api.anthropic.com";
   const endpoint = base.endsWith("/v1") ? base + "/messages" : base + "/v1/messages";
@@ -193,19 +216,10 @@ function anthropicStream(body, signal, onChunk) {
     const finish = (err) => {
       if (done) return;
       done = true;
-      if (signal) signal.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve();
     };
-    const onAbort = () => {
-      req.destroy();
-      finish(new Error("aborted"));
-    };
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
-    req.setTimeout(6e4, () => {
-      req.destroy();
-      finish(new Error("timeout"));
-    });
+    wire(req, { signal, timeoutMs: 6e4, settle: finish });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 400) {
@@ -296,19 +310,10 @@ function openaiStream(body, signal, onChunk) {
     const finish = (err) => {
       if (done) return;
       done = true;
-      if (signal) signal.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve();
     };
-    const onAbort = () => {
-      req.destroy();
-      finish(new Error("aborted"));
-    };
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
-    req.setTimeout(6e4, () => {
-      req.destroy();
-      finish(new Error("timeout"));
-    });
+    wire(req, { signal, timeoutMs: 6e4, settle: finish });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 400) {
@@ -672,31 +677,17 @@ function fetchText(url, depth = 0, signal = null) {
       reject(new Error("unsupported protocol: " + u.protocol));
       return;
     }
-    let done = false;
     const lib = u.protocol === "http:" ? http2 : https2;
     const req = lib.get(u, { headers: { "User-Agent": `ishcode/${VERSION}`, Accept: "text/html,text/plain,*/*" } });
     const finish = (err, val) => {
-      if (done) return;
-      done = true;
-      if (signal) signal.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve(val);
     };
-    const onAbort = () => {
-      req.destroy();
-      finish(new Error("aborted"));
-    };
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
-    req.setTimeout(2e4, () => {
-      req.destroy();
-      finish(new Error("timeout"));
-    });
+    wire(req, { signal, timeoutMs: 2e4, settle: finish });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
         res.resume();
-        if (signal) signal.removeEventListener("abort", onAbort);
-        done = true;
         resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
         return;
       }

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { cfg, isAnthropic, activeKey, VERSION } from './config.mjs';
+import { wire } from './http.mjs';
 
 function anthropicEndpoint() {
   const base = (/anthropic\.com/i.test(cfg.baseURL) || (cfg.provider === 'anthropic' && cfg.baseURL && !/openrouter\.ai/i.test(cfg.baseURL))) ? cfg.baseURL.replace(/\/$/, '') : 'https://api.anthropic.com';
@@ -66,12 +67,9 @@ function anthropicStream(body, signal, onChunk) {
     const finish = err => {
       if (done) return;
       done = true;
-      if (signal) signal.removeEventListener('abort', onAbort);
       if (err) reject(err); else resolve();
     };
-    const onAbort = () => { req.destroy(); finish(new Error('aborted')); };
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    req.setTimeout(60000, () => { req.destroy(); finish(new Error('timeout')); });
+    wire(req, { signal, timeoutMs: 60000, settle: finish });
     req.on('error', err => finish(err));
     req.on('response', res => {
       if (res.statusCode >= 400) {
@@ -143,12 +141,9 @@ function openaiStream(body, signal, onChunk) {
     const finish = err => {
       if (done) return;
       done = true;
-      if (signal) signal.removeEventListener('abort', onAbort);
       if (err) reject(err); else resolve();
     };
-    const onAbort = () => { req.destroy(); finish(new Error('aborted')); };
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    req.setTimeout(60000, () => { req.destroy(); finish(new Error('timeout')); });
+    wire(req, { signal, timeoutMs: 60000, settle: finish });
     req.on('error', err => finish(err));
     req.on('response', res => {
       if (res.statusCode >= 400) {

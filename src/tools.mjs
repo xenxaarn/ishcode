@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { spawn } from 'node:child_process';
 import { HOME, VERSION } from './config.mjs';
+import { wire } from './http.mjs';
 
 const P = p => path.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
 export const cap = (s, n = 20000) => (s.length > n ? s.slice(0, n / 2) + '\n...[truncated]...\n' + s.slice(-n / 2) : s);
@@ -143,24 +144,16 @@ function fetchText(url, depth = 0, signal = null) {
     if (signal && signal.aborted) { reject(new Error('aborted')); return; }
     let u; try { u = new URL(url); } catch (e) { reject(e); return; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') { reject(new Error('unsupported protocol: ' + u.protocol)); return; }
-    let done = false;
     const lib = u.protocol === 'http:' ? http : https;
     const req = lib.get(u, { headers: { 'User-Agent': `ishcode/${VERSION}`, Accept: 'text/html,text/plain,*/*' } });
     const finish = (err, val) => {
-      if (done) return;
-      done = true;
-      if (signal) signal.removeEventListener('abort', onAbort);
       if (err) reject(err); else resolve(val);
     };
-    const onAbort = () => { req.destroy(); finish(new Error('aborted')); };
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    req.setTimeout(20000, () => { req.destroy(); finish(new Error('timeout')); });
+    wire(req, { signal, timeoutMs: 20000, settle: finish });
     req.on('error', err => finish(err));
     req.on('response', res => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
         res.resume();
-        if (signal) signal.removeEventListener('abort', onAbort);
-        done = true;
         resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
         return;
       }
