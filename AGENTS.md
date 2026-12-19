@@ -20,5 +20,5 @@ ishcode is a tiny terminal coding agent for iSH (Linux shell on iPhone), written
 - ESM (`"type": "module"`); source files are `.mjs`; bundle output is `.mjs` with a `#!/usr/bin/env node` banner.
 - Node built-ins only (`node:https`, `node:http`, `node:fs`, `node:child_process`); no `fetch`, no native modules, no TUI libs.
 - Plain ANSI only; helper functions in `term.mjs`.
-- No test suite. Verify via `npm run build` and manual TUI run.
+- Tests: `npm test` (Node's built-in test runner). Also verify via `npm run build` and a manual TUI run.
 - `AGENTS.md`/`CLAUDE.md` in cwd is injected into the agent's system prompt.

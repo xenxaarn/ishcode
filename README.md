@@ -18,7 +18,7 @@ A tiny terminal coding agent built for **[iSH](https://ishell.app)** (Linux shel
 
  Done. Added `--verbose` and passed it through.
 
- Build · deepseek-chat-v3.1:free · 5.5s · 95 tok/s
+ Build · deepseek-v4.1-flash-1214:free · 5.5s · 95 tok/s
 ```
 
 ## Install
@@ -38,7 +38,13 @@ export OPENROUTER_API_KEY=sk-or-...
 
 Optional alias: `alias ishcode='node ~/ishcode.mjs'`
 
-One-shot mode: `node ishcode.mjs "explain what this repo does"`
+One-shot mode: `node ishcode.mjs "explain what this repo does"`. One-shot runs keep mutating tools disabled unless you opt in with `--yes`:
+
+```sh
+node ishcode.mjs --yes "add a health check to the server"
+node ishcode.mjs --model deepseek/deepseek-v4.1-flash-1214:free "review this project"
+node ishcode.mjs --help
+```
 
 ## Usage
 
@@ -46,7 +52,7 @@ Type a message. Use `@path/to/file` to attach a file's contents. Paste multi-lin
 
 | Command | What it does |
 |---|---|
-| `/model <id>` | Set the model (e.g. `deepseek/deepseek-chat-v3.1:free`) |
+| `/model <id>` | Set the model (e.g. `deepseek/deepseek-v4.1-flash-1214:free`) |
 | `/models [filter\|free]` | List OpenRouter models with context sizes |
 | `/key <key>` | Save your API key |
 | `/effort low\|medium\|high\|off` | Reasoning effort for models that support it |
@@ -75,7 +81,7 @@ If `AGENTS.md` (or `CLAUDE.md`) exists in the working directory, it is added to 
 {
   "apiKey": "sk-or-...",
   "baseURL": "https://openrouter.ai/api/v1",
-  "model": "deepseek/deepseek-chat-v3.1:free",
+  "model": "deepseek/deepseek-v4.1-flash-1214:free",
   "effort": "",
   "permission": "ask",
   "compactAt": 0.8
@@ -86,7 +92,7 @@ Environment overrides: `OPENROUTER_API_KEY`, `ISHCODE_BASE` (any OpenAI-compatib
 
 ## Security
 
-**By default, `ishcode` asks for confirmation before running `bash`, `write`, or `edit`** (`permission: ask`). Use `/perm` to switch to `auto` mode if you want hands-free execution, and don't point it at directories you can't afford to lose. Your API key is stored in plain text in the config file.
+**By default, `ishcode` asks for confirmation before running `bash`, `write`, or `edit`** (`permission: ask`). One-shot mode denies those tools by default; explicitly pass `--yes` to allow them for that run. Use `/perm` in interactive mode to switch to `auto`, and don't point it at directories you can't afford to lose. Text editing tools refuse binary files and symbolic-link targets, write files atomically, and keep a bounded `/undo` history. Your API key is stored in plain text in the config file.
 
 ## Development
 
@@ -105,6 +111,7 @@ src/
 
 ```sh
 npm install
+npm test           # built-in Node test suite
 npm run build     # -> dist/ishcode.mjs
 ```
 
@@ -119,6 +126,7 @@ The runtime has no dependencies; esbuild is only used to bundle.
 
 ## Changelog
 
+- **0.5.0**: one-shot `--yes`/`--model`/`--version` options; safer atomic text writes, binary/symlink guards, terminal control-character filtering, bounded reads, and automated core tests; default model updated to DeepSeek V4.1 Flash 1214 (free).
 - **0.3.0**: inline diffs, `/undo`, `@file` mentions, `/init`, persistent input history, multi-line paste.
 - **0.2.0**: modular source + bundle, context meter, auto-compaction, `/models`, `!cmd`, `webfetch`.
 - **0.1.0**: first working agent loop with the six core tools.

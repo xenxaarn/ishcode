@@ -15,15 +15,27 @@ function snap(f) {
   if (ex) {
     try { if (fs.statSync(f).size > 1e6) return; } catch { return; }
   }
-  undoStack.push({ f, existed: ex, content: ex ? fs.readFileSync(f, 'utf8') : null });
+  undoStack.push({ f, existed: ex, content: ex ? fs.readFileSync(f, 'utf8') : null, mode: ex ? fs.statSync(f).mode & 0o777 : null });
   if (undoStack.length > 50) undoStack.shift();
+}
+function writeAtomic(f, content, mode) {
+  const tmp = `${f}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { mode: mode == null ? 0o666 : mode });
+    if (mode != null) fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, f);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
 }
 export function undo() {
   const s = undoStack.pop(); if (!s) return null;
-  if (s.existed) fs.writeFileSync(s.f, s.content); else { try { fs.unlinkSync(s.f); } catch {} }
+  if (s.existed) writeAtomic(s.f, s.content, s.mode);
+  else { try { fs.unlinkSync(s.f); } catch {} }
   return path.relative(process.cwd(), s.f) || s.f;
 }
-function lineDiff(a, b) {
+export function lineDiff(a, b) {
   const A = a.split('\n'), B = b.split('\n'); let i = 0;
   while (i < A.length && i < B.length && A[i] === B[i]) i++;
   let j = 0; while (j < A.length - i && j < B.length - i && A[A.length - 1 - j] === B[B.length - 1 - j]) j++;
@@ -183,21 +195,42 @@ export async function execTool(name, a, signal) {
       case 'bash': { const r = await run('sh', ['-c', a.command], signal, a.timeout || 120); return { ok: r.ok, text: r.text + (r.code ? `\n[exit ${r.code}]` : '') }; }
       case 'read': {
         const f = P(a.path);
-        if (fs.statSync(f).isDirectory()) return { ok: true, text: fs.readdirSync(f, { withFileTypes: true }).map(e => e.name + (e.isDirectory() ? '/' : '')).join('\n') };
-        const off = Math.max(1, a.offset || 1), lim = a.limit || 2000;
-        const lines = fs.readFileSync(f, 'utf8').split('\n').slice(off - 1, off - 1 + lim);
+        const st = fs.statSync(f);
+        if (st.isDirectory()) return { ok: true, text: cap(fs.readdirSync(f, { withFileTypes: true }).map(e => e.name + (e.isDirectory() ? '/' : '')).join('\n'), 30000) };
+        if (st.size > 2e6) return { ok: false, text: 'Error: file exceeds 2 MB; use a smaller range or shell tools' };
+        const raw = fs.readFileSync(f);
+        if (isBinary(raw)) return { ok: false, text: 'Error: refusing to display a binary file' };
+        const off = Math.max(1, Math.floor(Number(a.offset) || 1));
+        const lim = Math.min(5000, Math.max(1, Math.floor(Number(a.limit) || 2000)));
+        const lines = raw.toString('utf8').split('\n').slice(off - 1, off - 1 + lim);
         return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}\t${l}`).join('\n'), 30000) };
       }
-      case 'write': { if (signal && signal.aborted) return { ok: false, text: '[aborted]' }; const f = P(a.path); const had = fs.existsSync(f); const old = had ? fs.readFileSync(f, 'utf8') : ''; snap(f); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, a.content); return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split('\n'), at: 1, isNew: true } }; }
+      case 'write': {
+        if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
+        const f = P(a.path); const had = fs.existsSync(f);
+        if (had && fs.lstatSync(f).isSymbolicLink()) return { ok: false, text: 'Error: refusing to overwrite a symbolic link' };
+        if (had && fs.statSync(f).size > 2e6) return { ok: false, text: 'Error: refusing to replace files over 2 MB; use shell tools instead' };
+        if (had && fs.statSync(f).isFile() && isBinary(fs.readFileSync(f).subarray(0, 512))) return { ok: false, text: 'Error: refusing to overwrite a binary file' };
+        const old = had ? fs.readFileSync(f, 'utf8') : '';
+        const mode = had ? fs.statSync(f).mode & 0o777 : null;
+        snap(f); fs.mkdirSync(path.dirname(f), { recursive: true }); writeAtomic(f, a.content, mode);
+        return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split('\n'), at: 1, isNew: true } };
+      }
       case 'edit': {
         if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
-        const f = P(a.path); const t = fs.readFileSync(f, 'utf8');
+        const f = P(a.path);
+        if (fs.lstatSync(f).isSymbolicLink()) return { ok: false, text: 'Error: refusing to edit a symbolic link' };
+        if (fs.statSync(f).size > 2e6) return { ok: false, text: 'Error: file exceeds 2 MB; use shell tools instead' };
+        const raw = fs.readFileSync(f);
+        if (isBinary(raw.subarray(0, 512))) return { ok: false, text: 'Error: refusing to edit a binary file' };
+        const t = raw.toString('utf8');
         const n = a.old_string ? t.split(a.old_string).length - 1 : 0;
         if (n === 0) return { ok: false, text: 'Error: old_string not found' };
         if (n > 1 && !a.replace_all) return { ok: false, text: `Error: old_string matches ${n} times; add context or set replace_all` };
-        snap(f); fs.writeFileSync(f, t.split(a.old_string).join(a.new_string));
-        const d = lineDiff(a.old_string, a.new_string); d.at += t.slice(0, t.indexOf(a.old_string)).split('\n').length - 1;
-        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? 's' : ''})`, diff: d };
+        const updated = t.split(a.old_string).join(a.new_string);
+        const mode = fs.statSync(f).mode & 0o777;
+        snap(f); writeAtomic(f, updated, mode);
+        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? 's' : ''})`, diff: lineDiff(t, updated) };
       }
       case 'glob': { const acc = []; walk(P(a.path || '.'), globRe(a.pattern), acc); return { ok: true, text: acc.join('\n') || 'no matches' }; }
       case 'grep': { return { ok: true, text: pureGrep(a.pattern, a.path, a.include, signal) }; }

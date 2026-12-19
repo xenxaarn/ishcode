@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { cfg, state, shortModel } from './config.mjs';
-import { out, cols, purple, green, amber, dim, red, mdLine, spinStart, spinStop } from './term.mjs';
+import { out, cols, purple, green, amber, dim, red, mdLine, safeTerminal, spinStart, spinStop } from './term.mjs';
 import { chatStream } from './api.mjs';
 import { TOOLS, execTool, toolLabel } from './tools.mjs';
 
@@ -113,12 +113,12 @@ export async function runTurn(signal) {
       if (signal && signal.aborted) { msgs.push({ role: 'tool', tool_call_id: id, content: 'aborted by user' }); continue; }
       let a = {}, parseErr = null;
       try { a = JSON.parse(c.args || '{}'); } catch (e) { parseErr = e; }
-      const label = toolLabel(c.name, a).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
-      out(` ${dim('▸')} ${amber(c.name)} ${dim(label)}\n`);
+      const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
+      out(` ${dim('▸')} ${amber(safeTerminal(c.name))} ${dim(label)}\n`);
       let r;
       if (parseErr) r = { ok: false, text: 'Error: invalid JSON arguments: ' + parseErr.message };
       else if (cfg.permission === 'ask' && ['bash', 'write', 'edit'].includes(c.name)) {
-        if (!state.rl) r = { ok: false, text: 'Permission denied: non-interactive mode with permission=ask' };
+        if (!state.rl) r = { ok: false, text: 'Permission denied in one-shot mode; rerun with --yes to allow mutating tools' };
         else {
           const ans = (await ask(` ${amber('allow?')} ${dim('[Y/n]')} `, signal)).trim().toLowerCase();
           if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
@@ -126,7 +126,7 @@ export async function runTurn(signal) {
       }
       if (!r) { spinStart('running'); r = await execTool(c.name, a, signal); spinStop(); }
       const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
-      const lines = r.text.split('\n').filter(l => l.trim());
+      const lines = safeTerminal(r.text).split('\n').filter(l => l.trim());
       const w = Math.max(10, cols() - 6);
       for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}\n`);
       if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines · /out ${refIdx}`)}\n`);
@@ -134,9 +134,9 @@ export async function runTurn(signal) {
         const d = r.diff;
         if (d.isNew) out(`   ${green('+' + d.add.length + ' lines')}\n`);
         else {
-          d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + l.slice(0, w - 8))}\n`));
+          d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + safeTerminal(l).slice(0, w - 8))}\n`));
           if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed · /out ' + refIdx)}\n`);
-          d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + l.slice(0, w - 8))}\n`));
+          d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + safeTerminal(l).slice(0, w - 8))}\n`));
           if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added · /out ' + refIdx)}\n`);
         }
       }

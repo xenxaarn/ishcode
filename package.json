@@ -1,6 +1,6 @@
 {
   "name": "ishcode",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "Tiny terminal coding agent for iSH",
   "license": "MIT",
@@ -11,7 +11,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "esbuild src/main.mjs --bundle --platform=node --format=esm --target=node18 --banner:js='#!/usr/bin/env node' --outfile=dist/ishcode.mjs"
+    "build": "esbuild src/main.mjs --bundle --platform=node --format=esm --target=node18 --banner:js='#!/usr/bin/env node' --outfile=dist/ishcode.mjs",
+    "test": "node --test"
   },
   "devDependencies": {
     "esbuild": "^0.28.2"

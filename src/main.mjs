@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { cfg, persist, state, VERSION, HOME, HIST_FILE, isAnthropic, activeKey, shortModel } from './config.mjs';
-import { out, cols, purple, green, amber, dim, red, bold, fmtK, panel, spinStart, spinStop } from './term.mjs';
+import { out, cols, purple, green, amber, dim, red, bold, fmtK, panel, safeTerminal, spinStart, spinStop } from './term.mjs';
 import { getModels, ctxLenFor } from './api.mjs';
 import { newSession, saveSession, listSessions } from './session.mjs';
 import { runTurn, compact, ask } from './agent.mjs';
@@ -79,19 +79,20 @@ function printToolOutput(arg) {
   if (!arg) {
     list.forEach((o, i) => {
       const lines = o.text.split('\n').length;
-      out(` ${amber(String(i + 1).padStart(2))} ${o.ok ? green(o.name) : red(o.name)} ${dim((o.label || '').slice(0, 40))} ${dim(`· ${lines} lines`)}\n`);
+      const name = safeTerminal(o.name), label = safeTerminal(o.label || '');
+      out(` ${amber(String(i + 1).padStart(2))} ${o.ok ? green(name) : red(name)} ${dim(label.slice(0, 40))} ${dim(`· ${lines} lines`)}\n`);
     });
     return;
   }
   const idx = arg === 'last' ? 0 : parseInt(arg, 10) - 1;
   const o = list[idx];
   if (!o) { out(' ' + red('no such output') + dim(` (1-${list.length})`) + '\n'); return; }
-  out(`\n ${amber(o.name)} ${dim(o.label || '')}\n`);
+  out(`\n ${amber(safeTerminal(o.name))} ${dim(safeTerminal(o.label || ''))}\n`);
   if (o.diff && !o.diff.isNew) {
-    o.diff.del.forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + ' - ' + l)}\n`));
-    o.diff.add.forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + ' + ' + l)}\n`));
+    o.diff.del.forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + ' - ' + safeTerminal(l))}\n`));
+    o.diff.add.forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + ' + ' + safeTerminal(l))}\n`));
   }
-  o.text.split('\n').forEach(l => out(' ' + (o.ok ? dim(l) : red(l)) + '\n'));
+  safeTerminal(o.text).split('\n').forEach(l => out(' ' + (o.ok ? dim(l) : red(l)) + '\n'));
 }
 
 async function runPalette() {
@@ -111,7 +112,7 @@ async function command(line) {
     const h = Object.prototype.hasOwnProperty.call(COMMANDS, cmd) ? COMMANDS[cmd] : null;
     if (!h) { say(red('unknown command') + dim(' (try /help or /menu)')); return; }
     await h(arg, say);
-  } catch (e) { spinStop(); say(red('x ' + e.message)); }
+  } catch (e) { spinStop(); say(red('x ' + safeTerminal(e.message))); }
 }
 
 const cmdHelp = (arg, say) => { out('\n'); HELP.forEach(([c, d]) => say(`${amber(c.padEnd(32))}${dim(d)}`)); };
@@ -119,7 +120,7 @@ const cmdOut = (arg, say) => { printToolOutput(arg); };
 const cmdTabs = (arg, say) => {
   state.tabs.forEach((s, i) => {
     const mark = i === state.activeTab ? purple('●') : dim('○');
-    say(`${mark} ${amber(String(i + 1))} ${s.title || '(untitled)'} ${dim('· ' + s.messages.length + ' msgs')}`);
+    say(`${mark} ${amber(String(i + 1))} ${safeTerminal(s.title || '(untitled)')} ${dim('· ' + s.messages.length + ' msgs')}`);
   });
 };
 const cmdTab = async (arg, say) => {
@@ -151,7 +152,7 @@ const cmdTab = async (arg, say) => {
   } else {
     const idx = parseInt(arg, 10) - 1;
     if (!switchTab(idx)) say(red('no such tab'));
-    else say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length} ${dim(state.session.title || '(untitled)')}`);
+    else say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length} ${dim(safeTerminal(state.session.title || '(untitled)'))}`);
   }
 };
 const cmdProvider = async (arg, say) => {
@@ -183,10 +184,10 @@ const cmdUndo = (arg, say) => { const r = undo(); say(r ? green('reverted ') + r
 const cmdNew = (arg, say) => { saveSession(); state.session = newSession(); state.tabs[state.activeTab] = state.session; state.lastCtx = 0; say(dim('new session')); };
 const cmdResume = (arg, say) => {
   const all = listSessions();
-  if (!arg) { if (!all.length) say(dim('no saved sessions')); all.forEach((s, i) => say(`${amber(String(i + 1))} ${s.title || '(untitled)'} ${dim('· ' + s.messages.length + ' msgs · ' + s.cwd)}`)); return; }
+  if (!arg) { if (!all.length) say(dim('no saved sessions')); all.forEach((s, i) => say(`${amber(String(i + 1))} ${safeTerminal(s.title || '(untitled)')} ${dim('· ' + s.messages.length + ' msgs · ' + safeTerminal(s.cwd))}`)); return; }
   const s = all[parseInt(arg, 10) - 1];
   if (!s) { say(red('no such session')); return; }
-  saveSession(); state.session = s; state.tabs[state.activeTab] = s; state.lastCtx = 0; say(`resumed ${green(s.title || s.id)} ${dim('(' + s.messages.length + ' messages)')}`);
+  saveSession(); state.session = s; state.tabs[state.activeTab] = s; state.lastCtx = 0; say(`resumed ${green(safeTerminal(s.title || s.id))} ${dim('(' + s.messages.length + ' messages)')}`);
 };
 const cmdExit = (arg, say) => { saveSession(); out('\x1b[?25h\n'); process.exit(0); };
 
@@ -211,12 +212,27 @@ const COMMANDS = {
 };
 
 async function main() {
-  const args = process.argv.slice(2);
-  if (args[0] === '-h' || args[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode            interactive\n       ishcode "prompt"   one-shot\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
-  if (args.length) {
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === '-h' || rawArgs[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode [--model ID]                 interactive\n       ishcode [--yes] [--model ID] "prompt" one-shot\n\n--yes         allow bash/write/edit tools in one-shot mode (default: denied)\n--model ID    use a model for this run (default: ${cfg.model})\n--version     print version\n\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
+  if (rawArgs[0] === '--version' || rawArgs[0] === '-v') { out(`ishcode ${VERSION}\n`); return; }
+  let oneShotYes = false, promptArgs = [], parsingOptions = true;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const a = rawArgs[i];
+    if (parsingOptions && a === '--yes') { oneShotYes = true; continue; }
+    if (parsingOptions && a === '--model') {
+      if (!rawArgs[i + 1]) { out('missing value for --model\n'); process.exitCode = 2; return; }
+      cfg.model = rawArgs[++i]; continue;
+    }
+    if (parsingOptions && a.startsWith('--')) { out(`unknown option: ${a} (try --help)\n`); process.exitCode = 2; return; }
+    parsingOptions = false;
+    promptArgs.push(a);
+  }
+  if (oneShotYes && !promptArgs.length) { out('--yes is only valid with a one-shot prompt\n'); process.exitCode = 2; return; }
+  if (promptArgs.length) {
+    if (oneShotYes) cfg.permission = 'auto';
     if (!activeKey()) { out('no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n'); process.exit(1); }
-    state.session.messages.push({ role: 'user', content: args.join(' ') }); state.session.title = args.join(' ').slice(0, 60);
-    try { await runTurn(new AbortController().signal); } catch (e) { spinStop(); out(`\n ${red('x ' + e.message)}\n`); process.exitCode = 1; }
+    state.session.messages.push({ role: 'user', content: promptArgs.join(' ') }); state.session.title = promptArgs.join(' ').slice(0, 60);
+    try { await runTurn(new AbortController().signal); } catch (e) { spinStop(); out(`\n ${red('x ' + safeTerminal(e.message))}\n`); process.exitCode = 1; }
     saveSession(); return;
   }
   let hist = []; try { hist = fs.readFileSync(HIST_FILE, 'utf8').split('\n').filter(Boolean).slice(-200).reverse(); } catch {}
@@ -268,7 +284,7 @@ async function main() {
     busy = true; ac = new AbortController();
     state.session.messages.push({ role: 'user', content: m.text }); if (!state.session.title) state.session.title = line.slice(0, 60);
     try { await runTurn(ac.signal); }
-    catch (e) { spinStop(); out(e.message === 'aborted' ? `\n ${dim('interrupted')}\n` : `\n ${red('x ' + e.message)}\n`); }
+    catch (e) { spinStop(); out(e.message === 'aborted' ? `\n ${dim('interrupted')}\n` : `\n ${red('x ' + safeTerminal(e.message))}\n`); }
     busy = false; saveSession(); showPrompt();
   }
   showPrompt();

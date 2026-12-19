@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 export const HOME = os.homedir();
 export const CFG_DIR = path.join(HOME, '.config', 'ishcode');
 export const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -12,7 +12,7 @@ const DEFAULTS = {
   anthropicKey: '',
   provider: 'auto', // 'auto' | 'openai' | 'anthropic'
   baseURL: 'https://openrouter.ai/api/v1',
-  model: 'deepseek/deepseek-chat-v3.1:free',
+  model: 'deepseek/deepseek-v4.1-flash-1214:free',
   effort: '',
   permission: 'ask',
   compactAt: 0.8,

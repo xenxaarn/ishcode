@@ -6,10 +6,16 @@ export const bold = s => `\x1b[1m${s}\x1b[22m`;
 export const BG = '\x1b[48;5;235m', RST = '\x1b[0m';
 export const fmtK = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n));
 
+// Strip terminal control sequences from untrusted model, tool, and user text.
+// Keep newlines and tabs so formatted output remains readable.
+export function safeTerminal(text) {
+  return String(text).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+}
+
 export function panel(text) {
   const inner = Math.max(10, cols() - 3);
   const rows = [];
-  for (const raw of text.split('\n')) { let s = raw; do { rows.push(s.slice(0, inner)); s = s.slice(inner); } while (s.length); }
+  for (const raw of safeTerminal(text).split('\n')) { let s = raw; do { rows.push(s.slice(0, inner)); s = s.slice(inner); } while (s.length); }
   const row = t => out(`\x1b[38;5;105m┃${BG} ${t.padEnd(inner)}${RST}\n`);
   out('\n'); row(''); rows.forEach(row); row('');
 }
@@ -20,6 +26,7 @@ const inline = s => {
   return safe.replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x))).replace(/\0C(\d+)\0/g, (_, i) => spans[i]);
 };
 export function mdLine(line, st) {
+  line = safeTerminal(line);
   if (/^\s*```/.test(line)) { st.fence = !st.fence; return dim('  ' + line.trim()); }
   if (st.fence) return cyan('  ' + line);
   let m;

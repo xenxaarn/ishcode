@@ -9,7 +9,7 @@ import readline from "node:readline";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-var VERSION = "0.4.0";
+var VERSION = "0.5.0";
 var HOME = os.homedir();
 var CFG_DIR = path.join(HOME, ".config", "ishcode");
 var CFG_FILE = path.join(CFG_DIR, "config.json");
@@ -21,7 +21,7 @@ var DEFAULTS = {
   provider: "auto",
   // 'auto' | 'openai' | 'anthropic'
   baseURL: "https://openrouter.ai/api/v1",
-  model: "deepseek/deepseek-chat-v3.1:free",
+  model: "deepseek/deepseek-v4.1-flash-1214:free",
   effort: "",
   permission: "ask",
   compactAt: 0.8
@@ -81,10 +81,13 @@ var bold = (s) => `\x1B[1m${s}\x1B[22m`;
 var BG = "\x1B[48;5;235m";
 var RST = "\x1B[0m";
 var fmtK = (n) => n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : String(n);
+function safeTerminal(text) {
+  return String(text).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+}
 function panel(text) {
   const inner = Math.max(10, cols() - 3);
   const rows = [];
-  for (const raw of text.split("\n")) {
+  for (const raw of safeTerminal(text).split("\n")) {
     let s = raw;
     do {
       rows.push(s.slice(0, inner));
@@ -104,6 +107,7 @@ var inline = (s) => {
   return safe.replace(/\*\*([^*]+)\*\*/g, (_, x) => bold(amber(x))).replace(/\0C(\d+)\0/g, (_, i) => spans[i]);
 };
 function mdLine(line, st) {
+  line = safeTerminal(line);
   if (/^\s*```/.test(line)) {
     st.fence = !st.fence;
     return dim("  " + line.trim());
@@ -495,13 +499,27 @@ function snap(f) {
       return;
     }
   }
-  undoStack.push({ f, existed: ex, content: ex ? fs3.readFileSync(f, "utf8") : null });
+  undoStack.push({ f, existed: ex, content: ex ? fs3.readFileSync(f, "utf8") : null, mode: ex ? fs3.statSync(f).mode & 511 : null });
   if (undoStack.length > 50) undoStack.shift();
+}
+function writeAtomic(f, content, mode) {
+  const tmp = `${f}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs3.writeFileSync(tmp, content, { mode: mode == null ? 438 : mode });
+    if (mode != null) fs3.chmodSync(tmp, mode);
+    fs3.renameSync(tmp, f);
+  } catch (e) {
+    try {
+      fs3.unlinkSync(tmp);
+    } catch {
+    }
+    throw e;
+  }
 }
 function undo() {
   const s = undoStack.pop();
   if (!s) return null;
-  if (s.existed) fs3.writeFileSync(s.f, s.content);
+  if (s.existed) writeAtomic(s.f, s.content, s.mode);
   else {
     try {
       fs3.unlinkSync(s.f);
@@ -734,33 +752,46 @@ async function execTool(name, a, signal) {
       }
       case "read": {
         const f = P(a.path);
-        if (fs3.statSync(f).isDirectory()) return { ok: true, text: fs3.readdirSync(f, { withFileTypes: true }).map((e) => e.name + (e.isDirectory() ? "/" : "")).join("\n") };
-        const off = Math.max(1, a.offset || 1), lim = a.limit || 2e3;
-        const lines = fs3.readFileSync(f, "utf8").split("\n").slice(off - 1, off - 1 + lim);
+        const st = fs3.statSync(f);
+        if (st.isDirectory()) return { ok: true, text: cap(fs3.readdirSync(f, { withFileTypes: true }).map((e) => e.name + (e.isDirectory() ? "/" : "")).join("\n"), 3e4) };
+        if (st.size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use a smaller range or shell tools" };
+        const raw = fs3.readFileSync(f);
+        if (isBinary(raw)) return { ok: false, text: "Error: refusing to display a binary file" };
+        const off = Math.max(1, Math.floor(Number(a.offset) || 1));
+        const lim = Math.min(5e3, Math.max(1, Math.floor(Number(a.limit) || 2e3)));
+        const lines = raw.toString("utf8").split("\n").slice(off - 1, off - 1 + lim);
         return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}	${l}`).join("\n"), 3e4) };
       }
       case "write": {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
         const f = P(a.path);
         const had = fs3.existsSync(f);
+        if (had && fs3.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to overwrite a symbolic link" };
+        if (had && fs3.statSync(f).size > 2e6) return { ok: false, text: "Error: refusing to replace files over 2 MB; use shell tools instead" };
+        if (had && fs3.statSync(f).isFile() && isBinary(fs3.readFileSync(f).subarray(0, 512))) return { ok: false, text: "Error: refusing to overwrite a binary file" };
         const old = had ? fs3.readFileSync(f, "utf8") : "";
+        const mode = had ? fs3.statSync(f).mode & 511 : null;
         snap(f);
         fs3.mkdirSync(path3.dirname(f), { recursive: true });
-        fs3.writeFileSync(f, a.content);
+        writeAtomic(f, a.content, mode);
         return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split("\n"), at: 1, isNew: true } };
       }
       case "edit": {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
         const f = P(a.path);
-        const t = fs3.readFileSync(f, "utf8");
+        if (fs3.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to edit a symbolic link" };
+        if (fs3.statSync(f).size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use shell tools instead" };
+        const raw = fs3.readFileSync(f);
+        if (isBinary(raw.subarray(0, 512))) return { ok: false, text: "Error: refusing to edit a binary file" };
+        const t = raw.toString("utf8");
         const n = a.old_string ? t.split(a.old_string).length - 1 : 0;
         if (n === 0) return { ok: false, text: "Error: old_string not found" };
         if (n > 1 && !a.replace_all) return { ok: false, text: `Error: old_string matches ${n} times; add context or set replace_all` };
+        const updated = t.split(a.old_string).join(a.new_string);
+        const mode = fs3.statSync(f).mode & 511;
         snap(f);
-        fs3.writeFileSync(f, t.split(a.old_string).join(a.new_string));
-        const d = lineDiff(a.old_string, a.new_string);
-        d.at += t.slice(0, t.indexOf(a.old_string)).split("\n").length - 1;
-        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? "s" : ""})`, diff: d };
+        writeAtomic(f, updated, mode);
+        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? "s" : ""})`, diff: lineDiff(t, updated) };
       }
       case "glob": {
         const acc = [];
@@ -950,13 +981,13 @@ async function runTurn(signal) {
       } catch (e) {
         parseErr = e;
       }
-      const label = toolLabel(c.name, a).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6));
-      out(` ${dim("\u25B8")} ${amber(c.name)} ${dim(label)}
+      const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6));
+      out(` ${dim("\u25B8")} ${amber(safeTerminal(c.name))} ${dim(label)}
 `);
       let r;
       if (parseErr) r = { ok: false, text: "Error: invalid JSON arguments: " + parseErr.message };
       else if (cfg.permission === "ask" && ["bash", "write", "edit"].includes(c.name)) {
-        if (!state.rl) r = { ok: false, text: "Permission denied: non-interactive mode with permission=ask" };
+        if (!state.rl) r = { ok: false, text: "Permission denied in one-shot mode; rerun with --yes to allow mutating tools" };
         else {
           const ans = (await ask(` ${amber("allow?")} ${dim("[Y/n]")} `, signal)).trim().toLowerCase();
           if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
@@ -968,7 +999,7 @@ async function runTurn(signal) {
         spinStop();
       }
       const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
-      const lines = r.text.split("\n").filter((l) => l.trim());
+      const lines = safeTerminal(r.text).split("\n").filter((l) => l.trim());
       const w = Math.max(10, cols() - 6);
       for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}
 `);
@@ -979,11 +1010,11 @@ async function runTurn(signal) {
         if (d.isNew) out(`   ${green("+" + d.add.length + " lines")}
 `);
         else {
-          d.del.slice(0, 8).forEach((l, i2) => out(`   ${red(String(d.at + i2).padStart(4) + " - " + l.slice(0, w - 8))}
+          d.del.slice(0, 8).forEach((l, i2) => out(`   ${red(String(d.at + i2).padStart(4) + " - " + safeTerminal(l).slice(0, w - 8))}
 `));
           if (d.del.length > 8) out(`   ${dim("... +" + (d.del.length - 8) + " removed \xB7 /out " + refIdx)}
 `);
-          d.add.slice(0, 8).forEach((l, i2) => out(`   ${green(String(d.at + i2).padStart(4) + " + " + l.slice(0, w - 8))}
+          d.add.slice(0, 8).forEach((l, i2) => out(`   ${green(String(d.at + i2).padStart(4) + " + " + safeTerminal(l).slice(0, w - 8))}
 `));
           if (d.add.length > 8) out(`   ${dim("... +" + (d.add.length - 8) + " added \xB7 /out " + refIdx)}
 `);
@@ -1070,7 +1101,8 @@ function printToolOutput(arg) {
   if (!arg) {
     list.forEach((o2, i) => {
       const lines = o2.text.split("\n").length;
-      out(` ${amber(String(i + 1).padStart(2))} ${o2.ok ? green(o2.name) : red(o2.name)} ${dim((o2.label || "").slice(0, 40))} ${dim(`\xB7 ${lines} lines`)}
+      const name = safeTerminal(o2.name), label = safeTerminal(o2.label || "");
+      out(` ${amber(String(i + 1).padStart(2))} ${o2.ok ? green(name) : red(name)} ${dim(label.slice(0, 40))} ${dim(`\xB7 ${lines} lines`)}
 `);
     });
     return;
@@ -1082,15 +1114,15 @@ function printToolOutput(arg) {
     return;
   }
   out(`
- ${amber(o.name)} ${dim(o.label || "")}
+ ${amber(safeTerminal(o.name))} ${dim(safeTerminal(o.label || ""))}
 `);
   if (o.diff && !o.diff.isNew) {
-    o.diff.del.forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + " - " + l)}
+    o.diff.del.forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + " - " + safeTerminal(l))}
 `));
-    o.diff.add.forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + " + " + l)}
+    o.diff.add.forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + " + " + safeTerminal(l))}
 `));
   }
-  o.text.split("\n").forEach((l) => out(" " + (o.ok ? dim(l) : red(l)) + "\n"));
+  safeTerminal(o.text).split("\n").forEach((l) => out(" " + (o.ok ? dim(l) : red(l)) + "\n"));
 }
 async function runPalette() {
   out("\n");
@@ -1119,7 +1151,7 @@ async function command(line) {
     await h(arg, say);
   } catch (e) {
     spinStop();
-    say(red("x " + e.message));
+    say(red("x " + safeTerminal(e.message)));
   }
 }
 var cmdHelp = (arg, say) => {
@@ -1132,7 +1164,7 @@ var cmdOut = (arg, say) => {
 var cmdTabs = (arg, say) => {
   state.tabs.forEach((s, i) => {
     const mark = i === state.activeTab ? purple("\u25CF") : dim("\u25CB");
-    say(`${mark} ${amber(String(i + 1))} ${s.title || "(untitled)"} ${dim("\xB7 " + s.messages.length + " msgs")}`);
+    say(`${mark} ${amber(String(i + 1))} ${safeTerminal(s.title || "(untitled)")} ${dim("\xB7 " + s.messages.length + " msgs")}`);
   });
 };
 var cmdTab = async (arg, say) => {
@@ -1170,7 +1202,7 @@ var cmdTab = async (arg, say) => {
   } else {
     const idx = parseInt(arg, 10) - 1;
     if (!switchTab(idx)) say(red("no such tab"));
-    else say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length} ${dim(state.session.title || "(untitled)")}`);
+    else say(`tab ${amber(String(state.activeTab + 1))}/${state.tabs.length} ${dim(safeTerminal(state.session.title || "(untitled)"))}`);
   }
 };
 var cmdProvider = async (arg, say) => {
@@ -1239,7 +1271,7 @@ var cmdResume = (arg, say) => {
   const all = listSessions();
   if (!arg) {
     if (!all.length) say(dim("no saved sessions"));
-    all.forEach((s2, i) => say(`${amber(String(i + 1))} ${s2.title || "(untitled)"} ${dim("\xB7 " + s2.messages.length + " msgs \xB7 " + s2.cwd)}`));
+    all.forEach((s2, i) => say(`${amber(String(i + 1))} ${safeTerminal(s2.title || "(untitled)")} ${dim("\xB7 " + s2.messages.length + " msgs \xB7 " + safeTerminal(s2.cwd))}`));
     return;
   }
   const s = all[parseInt(arg, 10) - 1];
@@ -1251,7 +1283,7 @@ var cmdResume = (arg, say) => {
   state.session = s;
   state.tabs[state.activeTab] = s;
   state.lastCtx = 0;
-  say(`resumed ${green(s.title || s.id)} ${dim("(" + s.messages.length + " messages)")}`);
+  say(`resumed ${green(safeTerminal(s.title || s.id))} ${dim("(" + s.messages.length + " messages)")}`);
 };
 var cmdExit = (arg, say) => {
   saveSession();
@@ -1278,28 +1310,69 @@ var COMMANDS = {
   quit: cmdExit
 };
 async function main() {
-  const args = process.argv.slice(2);
-  if (args[0] === "-h" || args[0] === "--help") {
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === "-h" || rawArgs[0] === "--help") {
     out(`ishcode ${VERSION}
-usage: ishcode            interactive
-       ishcode "prompt"   one-shot
+usage: ishcode [--model ID]                 interactive
+       ishcode [--yes] [--model ID] "prompt" one-shot
+
+--yes         allow bash/write/edit tools in one-shot mode (default: denied)
+--model ID    use a model for this run (default: ${cfg.model})
+--version     print version
+
 env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
 `);
     return;
   }
-  if (args.length) {
+  if (rawArgs[0] === "--version" || rawArgs[0] === "-v") {
+    out(`ishcode ${VERSION}
+`);
+    return;
+  }
+  let oneShotYes = false, promptArgs = [], parsingOptions = true;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const a = rawArgs[i];
+    if (parsingOptions && a === "--yes") {
+      oneShotYes = true;
+      continue;
+    }
+    if (parsingOptions && a === "--model") {
+      if (!rawArgs[i + 1]) {
+        out("missing value for --model\n");
+        process.exitCode = 2;
+        return;
+      }
+      cfg.model = rawArgs[++i];
+      continue;
+    }
+    if (parsingOptions && a.startsWith("--")) {
+      out(`unknown option: ${a} (try --help)
+`);
+      process.exitCode = 2;
+      return;
+    }
+    parsingOptions = false;
+    promptArgs.push(a);
+  }
+  if (oneShotYes && !promptArgs.length) {
+    out("--yes is only valid with a one-shot prompt\n");
+    process.exitCode = 2;
+    return;
+  }
+  if (promptArgs.length) {
+    if (oneShotYes) cfg.permission = "auto";
     if (!activeKey()) {
       out("no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n");
       process.exit(1);
     }
-    state.session.messages.push({ role: "user", content: args.join(" ") });
-    state.session.title = args.join(" ").slice(0, 60);
+    state.session.messages.push({ role: "user", content: promptArgs.join(" ") });
+    state.session.title = promptArgs.join(" ").slice(0, 60);
     try {
       await runTurn(new AbortController().signal);
     } catch (e) {
       spinStop();
       out(`
- ${red("x " + e.message)}
+ ${red("x " + safeTerminal(e.message))}
 `);
       process.exitCode = 1;
     }
@@ -1433,7 +1506,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
       out(e.message === "aborted" ? `
  ${dim("interrupted")}
 ` : `
- ${red("x " + e.message)}
+ ${red("x " + safeTerminal(e.message))}
 `);
     }
     busy = false;
