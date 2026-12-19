@@ -1,4 +1,6 @@
-export const out = s => process.stdout.write(s);
+let quietDepth = 0;
+export const setQuiet = quiet => { quietDepth = Math.max(0, quietDepth + (quiet ? 1 : -1)); };
+export const out = s => quietDepth ? true : process.stdout.write(s);
 export const cols = () => process.stdout.columns || 80;
 const colorsEnabled = () => !(process.env.NO_COLOR && String(process.env.NO_COLOR).length > 0);
 const col = n => s => colorsEnabled() ? `\x1b[38;5;${n}m${s}\x1b[0m` : String(s);
@@ -39,7 +41,7 @@ export function mdLine(line, st) {
 
 let spin = null;
 export function spinStart(label = 'thinking') {
-  if (!process.stdout.isTTY || spin) return;
+  if (!process.stdout.isTTY || spin || quietDepth) return;
   let i = 0; const f = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; const t0 = Date.now();
   spin = setInterval(() => out(`\r\x1b[2K ${purple(f[i++ % 10])} ${dim(label + ' ' + Math.floor((Date.now() - t0) / 1000) + 's')}`), 100);
 }

@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-export const VERSION = '0.10.0';
+export const VERSION = '0.15.0';
 export const HOME = os.homedir();
 export const CFG_DIR = path.join(HOME, '.config', 'ishcode');
 export const CFG_FILE = path.join(CFG_DIR, 'config.json');
+export const MCP_FILE = path.join(CFG_DIR, 'mcp.json');
 export const SESS_DIR = path.join(HOME, '.local', 'share', 'ishcode', 'sessions');
 export const HIST_FILE = path.join(HOME, '.local', 'share', 'ishcode', 'history');
 const DEFAULTS = {
@@ -15,6 +16,7 @@ const DEFAULTS = {
   model: 'deepseek/deepseek-v4.1-flash-1214:free',
   effort: '',
   permission: 'ask',
+  permissionRules: [],
   compactAt: 0.8,
 };
 let fileCfg = {};
@@ -48,5 +50,5 @@ export function persist(k, v) {
     throw e;
   }
 }
-export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0 };
+export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0 };
 export const shortModel = () => (cfg.model || '').split('/').pop();

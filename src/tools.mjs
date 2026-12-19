@@ -69,7 +69,15 @@ export const TOOLS = [
   fn('glob', 'Find files by glob pattern like src/**/*.js.', { pattern: S('glob'), path: S('root dir, default cwd') }, ['pattern']),
   fn('grep', 'Search file contents with an extended regex.', { pattern: S('regex'), path: S('dir or file, default .'), include: S('filename glob, e.g. *.js') }, ['pattern']),
   fn('webfetch', 'Fetch a URL and return its text (HTML stripped).', { url: S('http(s) url') }, ['url']),
+  fn('subagent', 'Ask a read-only Plan or Explore agent to investigate a focused task in fresh context. The child cannot edit files or start nested agents.', { task: S('focused investigation or planning prompt'), agent: { type: 'string', enum: ['plan', 'explore'], description: 'role for the child; defaults to explore' } }, ['task']),
 ];
+
+export function toolsForAgent(agent = 'build', mcpTools = []) {
+  const role = ['build', 'plan', 'explore'].includes(agent) ? agent : 'build';
+  if (role === 'build') return [...TOOLS.filter(t => t.function.name !== 'subagent'), TOOLS.find(t => t.function.name === 'subagent'), ...mcpTools];
+  const readOnly = new Set(['read', 'glob', 'grep', 'webfetch']);
+  return TOOLS.filter(t => readOnly.has(t.function.name));
+}
 
 export function run(cmd, args, signal, timeout = 120) {
   return new Promise(res => {

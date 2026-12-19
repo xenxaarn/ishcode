@@ -38,12 +38,13 @@ export OPENROUTER_API_KEY=sk-or-...
 
 Optional alias: `alias ishcode='node ~/ishcode.mjs'`
 
-One-shot mode: `node ishcode.mjs "explain what this repo does"`. One-shot runs keep mutating tools disabled unless you opt in with `--yes`:
+One-shot mode: `node ishcode.mjs "explain what this repo does"`. Pick a role with `--agent build|plan|explore`. One-shot runs keep mutating tools disabled unless you opt in with `--yes`:
 
 ```sh
 node ishcode.mjs --yes "add a health check to the server"
 node ishcode.mjs --model deepseek/deepseek-v4.1-flash-1214:free "review this project"
 node ishcode.mjs --no-color "explain this project"
+node ishcode.mjs --agent plan "design an auth flow"
 node ishcode.mjs --help
 ```
 
@@ -58,6 +59,10 @@ Type a message. Use `@path/to/file` to attach a file's contents. Paste multi-lin
 | `/export [md|json] [path]` | Export the active conversation (default: Markdown) |
 | `/retry` | Retry the last unanswered request after a network/API error |
 | `/clear` | Clear the terminal screen without clearing chat history |
+| `/agent [build|plan|explore]` | Choose a session role; Plan/Explore are read-only |
+| `/policy [list|add|clear]` | Configure ordered `allow`, `ask`, and `deny` rules |
+| `/mcp [reload]` | Inspect or reload local MCP servers |
+| `/worktree <list|create|open|remove>` | Manage isolated Git worktrees |
 | `/models [filter\|free]` | List OpenRouter models with context sizes |
 | `/key <key>` | Save your API key |
 | `/effort low\|medium\|high\|off` | Reasoning effort for models that support it |
@@ -72,11 +77,38 @@ Type a message. Use `@path/to/file` to attach a file's contents. Paste multi-lin
 
 ### Tools the model can use
 
-`bash`, `read`, `write`, `edit` (exact-match replace), `glob`, `grep`, `webfetch`.
+`bash`, `read`, `write`, `edit` (exact-match replace), `glob`, `grep`, `webfetch`, `subagent` (Build only), plus optional configured MCP tools.
 
 ### Project instructions
 
 If `AGENTS.md` (or `CLAUDE.md`) exists in the working directory, it is added to the system prompt.
+
+### Agent roles and permissions
+
+- **Build** is the default and can use the full tool set. It can delegate focused read-only research to **Plan** or **Explore** in a fresh context.
+- **Plan** and **Explore** can read/search files and fetch web pages, but their tool lists contain no shell or file-writing tools. Switch with `/agent plan` or use `--agent explore` for a one-shot request.
+- `/policy add <action> <allow|ask|deny> <resource>` appends an ordered rule; the last matching rule wins. Examples: `/policy add shell allow git status*` and `/policy add edit deny .env*`. `/perm` changes the default for mutating tools; explicit policy denies still apply.
+
+### MCP (local stdio)
+
+ishcode can connect to locally configured stdio MCP servers without a runtime library. Create `~/.config/ishcode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "example": {
+      "command": "node",
+      "args": ["/path/to/mcp-server.mjs"]
+    }
+  }
+}
+```
+
+Then run `/mcp reload`. Configured MCP tools are added to Build mode and require approval by default. Treat server commands as trusted executables. ishcode strips credential-like environment variables from MCP child processes unless explicitly supplied under that server's `env` config. MCP resources, prompts, OAuth, and remote HTTP transport are not implemented.
+
+### Git worktrees
+
+`/worktree create <name>` creates a branch and worktree beside the current checkout, then opens it in a new session tab. Use `/worktree list`, `/worktree open <path>`, and `/worktree remove <path-or-branch>` to manage them. Removal is confirmed and Git refuses to remove a dirty worktree. Worktree operations require Git to be installed.
 
 ## Configuration
 
@@ -89,6 +121,7 @@ If `AGENTS.md` (or `CLAUDE.md`) exists in the working directory, it is added to 
   "model": "deepseek/deepseek-v4.1-flash-1214:free",
   "effort": "",
   "permission": "ask",
+  "permissionRules": [],
   "compactAt": 0.8
 }
 ```
@@ -124,10 +157,10 @@ The runtime has no dependencies; esbuild is only used to bundle.
 
 ## Roadmap
 
-- Session tabs and a command palette
-- MCP client
+- Remote MCP transport, resources, prompts, and OAuth
+- Background subagent jobs and resumable child sessions
+- Language-server diagnostics
 - Native Anthropic adapter
-- Expandable tool output
 
 ## Changelog
 

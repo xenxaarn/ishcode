@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import { cfg, state, shortModel } from './config.mjs';
-import { out, cols, purple, green, amber, dim, red, mdLine, safeTerminal, spinStart, spinStop } from './term.mjs';
+import { out, cols, purple, green, amber, dim, red, mdLine, safeTerminal, setQuiet, spinStart, spinStop } from './term.mjs';
 import { chatStream } from './api.mjs';
-import { TOOLS, execTool, toolLabel } from './tools.mjs';
+import { execTool, toolLabel, toolsForAgent } from './tools.mjs';
+import { toolPermission } from './permissions.mjs';
+import { callMcpTool, getMcpTools, isMcpTool } from './mcp.mjs';
 
 export const ask = (q, signal) => new Promise((resolve, reject) => {
   if (signal && signal.aborted) { reject(new Error('aborted')); return; }
@@ -28,7 +30,13 @@ function recordToolOutput(name, label, ok, text, diff) {
 }
 
 function system() {
-  let s = `You are ishcode, a terse terminal coding agent. You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${new Date().toISOString().slice(0, 10)}.`;
+  const agent = state.session && state.session.agent || 'build';
+  const role = agent === 'plan'
+    ? 'You are in Plan mode. Inspect the project and produce a concise, actionable implementation plan. You are read-only: do not claim to make edits or run commands that modify files.'
+    : agent === 'explore'
+      ? 'You are in Explore mode. Search and read the project to answer the question accurately. Stay read-only and report relevant paths and findings.'
+      : 'You are in Build mode. Implement the requested change, verify it, and report what changed. For independent codebase analysis, you may delegate a focused read-only task to a Plan or Explore subagent.';
+  let s = `You are ishcode, a terse terminal coding agent. ${role} You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${new Date().toISOString().slice(0, 10)}.`;
   for (const f of ['AGENTS.md', 'CLAUDE.md']) { try { s += `\n\n# ${f}\n` + fs.readFileSync(f, 'utf8').slice(0, 8000); break; } catch {} }
   return s;
 }
@@ -36,6 +44,34 @@ function system() {
 function buildMessages() {
   const m = state.session.messages; const n = m.length;
   return m.map((x, i) => (x.role === 'tool' && i < n - 8 && typeof x.content === 'string' && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + '\n...[old output trimmed]' } : x));
+}
+
+async function runSubagent(args, signal) {
+  if (state.subagentDepth >= 1) return { ok: false, text: 'Subagents cannot start nested subagents' };
+  const task = String(args.task || '').trim();
+  if (!task) return { ok: false, text: 'Subagent task must not be empty' };
+  const agent = args.agent === 'plan' ? 'plan' : 'explore';
+  const parentSession = state.session, parentCtx = state.lastCtx, parentDepth = state.subagentDepth;
+  const oldCwd = process.cwd();
+  const child = { id: Date.now().toString(36) + '-child', cwd: parentSession.cwd || oldCwd, title: `${agent}: ${task.slice(0, 48)}`, agent, messages: [{ role: 'user', content: task.slice(0, 12000) }] };
+  state.session = child;
+  state.lastCtx = 0;
+  state.subagentDepth = parentDepth + 1;
+  try { if (child.cwd !== oldCwd) process.chdir(child.cwd); } catch {}
+  setQuiet(true);
+  try {
+    await runTurn(signal);
+    const last = child.messages[child.messages.length - 1];
+    return { ok: !!last && last.role === 'assistant', text: last && last.role === 'assistant' ? String(last.content || '').slice(0, 12000) : 'Subagent returned no final response' };
+  } catch (error) {
+    return { ok: false, text: `Subagent failed: ${error.message}` };
+  } finally {
+    setQuiet(false);
+    try { if (process.cwd() !== oldCwd) process.chdir(oldCwd); } catch {}
+    state.session = parentSession;
+    state.lastCtx = parentCtx;
+    state.subagentDepth = parentDepth;
+  }
 }
 
 export async function compact(signal) {
@@ -67,7 +103,11 @@ export async function runTurn(signal) {
     }
     let text = '', pending = '', usage = null, shown = false;
     const calls = []; const t1 = Date.now();
-    const body = { model: cfg.model, messages: [{ role: 'system', content: system() }, ...buildMessages()], tools: TOOLS, stream: true, usage: { include: true } };
+    const agent = state.session.agent || 'build';
+    const mcpTools = agent === 'build' ? await getMcpTools() : [];
+    const availableTools = toolsForAgent(agent, mcpTools);
+    const availableNames = new Set(availableTools.map(t => t.function.name));
+    const body = { model: cfg.model, messages: [{ role: 'system', content: system() }, ...buildMessages()], tools: availableTools, stream: true, usage: { include: true } };
     if (cfg.effort) body.reasoning = { effort: cfg.effort };
     const first = () => { if (!shown) { spinStop(); shown = true; out('\n'); } };
     for (let attempt = 0; ; attempt++) {
@@ -117,14 +157,25 @@ export async function runTurn(signal) {
       out(` ${dim('▸')} ${amber(safeTerminal(c.name))} ${dim(label)}\n`);
       let r;
       if (parseErr) r = { ok: false, text: 'Error: invalid JSON arguments: ' + parseErr.message };
-      else if (cfg.permission === 'ask' && ['bash', 'write', 'edit'].includes(c.name)) {
-        if (!state.rl) r = { ok: false, text: 'Permission denied in one-shot mode; rerun with --yes to allow mutating tools' };
-        else {
-          const ans = (await ask(` ${amber('allow?')} ${dim('[Y/n]')} `, signal)).trim().toLowerCase();
-          if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+      else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
+      else {
+        const decision = toolPermission(c.name, a);
+        if (decision === 'deny') r = { ok: false, text: `Permission denied by policy for ${c.name}` };
+        else if (decision === 'ask') {
+          if (!state.rl) r = { ok: false, text: 'Permission requires interactive approval; configure an allow rule or run interactively' };
+          else {
+            const ans = (await ask(` ${amber('allow')} ${amber(c.name)} ${dim('[Y/n]')} `, signal)).trim().toLowerCase();
+            if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+          }
         }
       }
-      if (!r) { spinStart('running'); r = await execTool(c.name, a, signal); spinStop(); }
+      if (!r) {
+        spinStart('running');
+        if (c.name === 'subagent') r = await runSubagent(a, signal);
+        else if (isMcpTool(c.name)) r = await callMcpTool(c.name, a, signal);
+        else r = await execTool(c.name, a, signal);
+        spinStop();
+      }
       const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
       const lines = safeTerminal(r.text).split('\n').filter(l => l.trim());
       const w = Math.max(10, cols() - 6);

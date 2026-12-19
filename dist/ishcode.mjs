@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 
 // src/main.mjs
-import fs5 from "node:fs";
-import path4 from "node:path";
+import fs7 from "node:fs";
+import path5 from "node:path";
 import readline from "node:readline";
 
 // src/config.mjs
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-var VERSION = "0.10.0";
+var VERSION = "0.15.0";
 var HOME = os.homedir();
 var CFG_DIR = path.join(HOME, ".config", "ishcode");
 var CFG_FILE = path.join(CFG_DIR, "config.json");
+var MCP_FILE = path.join(CFG_DIR, "mcp.json");
 var SESS_DIR = path.join(HOME, ".local", "share", "ishcode", "sessions");
 var HIST_FILE = path.join(HOME, ".local", "share", "ishcode", "history");
 var DEFAULTS = {
@@ -24,6 +25,7 @@ var DEFAULTS = {
   model: "deepseek/deepseek-v4.1-flash-1214:free",
   effort: "",
   permission: "ask",
+  permissionRules: [],
   compactAt: 0.8
 };
 var fileCfg = {};
@@ -72,11 +74,15 @@ function persist(k, v) {
     throw e;
   }
 }
-var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0 };
+var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0 };
 var shortModel = () => (cfg.model || "").split("/").pop();
 
 // src/term.mjs
-var out = (s) => process.stdout.write(s);
+var quietDepth = 0;
+var setQuiet = (quiet) => {
+  quietDepth = Math.max(0, quietDepth + (quiet ? 1 : -1));
+};
+var out = (s) => quietDepth ? true : process.stdout.write(s);
 var cols = () => process.stdout.columns || 80;
 var colorsEnabled = () => !(process.env.NO_COLOR && String(process.env.NO_COLOR).length > 0);
 var col = (n) => (s) => colorsEnabled() ? `\x1B[38;5;${n}m${s}\x1B[0m` : String(s);
@@ -131,7 +137,7 @@ function mdLine(line, st) {
 }
 var spin = null;
 function spinStart(label = "thinking") {
-  if (!process.stdout.isTTY || spin) return;
+  if (!process.stdout.isTTY || spin || quietDepth) return;
   let i = 0;
   const f = "\u280B\u2819\u2839\u2838\u283C\u2834\u2826\u2827\u2807\u280F";
   const t0 = Date.now();
@@ -445,7 +451,7 @@ async function ctxLenFor(model) {
 import fs2 from "node:fs";
 import path2 from "node:path";
 function newSession() {
-  return { id: Date.now().toString(36), cwd: process.cwd(), title: "", messages: [] };
+  return { id: Date.now().toString(36), cwd: process.cwd(), title: "", agent: "build", messages: [] };
 }
 function atomicPrivateWrite(dest, content) {
   fs2.mkdirSync(path2.dirname(dest), { recursive: true, mode: 448 });
@@ -535,7 +541,7 @@ function exportSession(session, format = "md", destination) {
 }
 
 // src/agent.mjs
-import fs4 from "node:fs";
+import fs5 from "node:fs";
 
 // src/tools.mjs
 import fs3 from "node:fs";
@@ -632,8 +638,15 @@ var TOOLS = [
   fn("edit", "Replace exact text in a file. old_string must match exactly once unless replace_all.", { path: S("file"), old_string: S("text to find"), new_string: S("replacement"), replace_all: { type: "boolean" } }, ["path", "old_string", "new_string"]),
   fn("glob", "Find files by glob pattern like src/**/*.js.", { pattern: S("glob"), path: S("root dir, default cwd") }, ["pattern"]),
   fn("grep", "Search file contents with an extended regex.", { pattern: S("regex"), path: S("dir or file, default ."), include: S("filename glob, e.g. *.js") }, ["pattern"]),
-  fn("webfetch", "Fetch a URL and return its text (HTML stripped).", { url: S("http(s) url") }, ["url"])
+  fn("webfetch", "Fetch a URL and return its text (HTML stripped).", { url: S("http(s) url") }, ["url"]),
+  fn("subagent", "Ask a read-only Plan or Explore agent to investigate a focused task in fresh context. The child cannot edit files or start nested agents.", { task: S("focused investigation or planning prompt"), agent: { type: "string", enum: ["plan", "explore"], description: "role for the child; defaults to explore" } }, ["task"])
 ];
+function toolsForAgent(agent = "build", mcpTools = []) {
+  const role = ["build", "plan", "explore"].includes(agent) ? agent : "build";
+  if (role === "build") return [...TOOLS.filter((t) => t.function.name !== "subagent"), TOOLS.find((t) => t.function.name === "subagent"), ...mcpTools];
+  const readOnly = /* @__PURE__ */ new Set(["read", "glob", "grep", "webfetch"]);
+  return TOOLS.filter((t) => readOnly.has(t.function.name));
+}
 function run(cmd, args, signal, timeout = 120) {
   return new Promise((res) => {
     if (signal && signal.aborted) {
@@ -872,6 +885,352 @@ async function execTool(name, a, signal) {
 }
 var toolLabel = (n, a) => ({ bash: a.command, read: a.path, write: a.path, edit: a.path, glob: a.pattern, grep: a.pattern + (a.path ? " " + a.path : ""), webfetch: a.url })[n] || "";
 
+// src/permissions.mjs
+var DEFAULTS2 = {
+  bash: { action: "shell", resource: (a) => a.command || "" },
+  write: { action: "edit", resource: (a) => a.path || "" },
+  edit: { action: "edit", resource: (a) => a.path || "" },
+  read: { action: "read", resource: (a) => a.path || "" },
+  glob: { action: "glob", resource: (a) => a.pattern || "" },
+  grep: { action: "grep", resource: (a) => a.pattern || "" },
+  webfetch: { action: "webfetch", resource: (a) => a.url || "" },
+  subagent: { action: "subagent", resource: (a) => a.agent || "explore" }
+};
+function wildcard(pattern, value) {
+  let source = "";
+  for (const ch of String(pattern)) {
+    if (ch === "*") source += ".*";
+    else if (ch === "?") source += ".";
+    else source += "\\^$+?.()|[]{}".includes(ch) ? "\\" + ch : ch;
+  }
+  try {
+    return new RegExp("^" + source + "$").test(String(value));
+  } catch {
+    return false;
+  }
+}
+function permissionFor(action, resource = "", fallback = "ask") {
+  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
+  let decision = null;
+  for (const rule of rules) {
+    if (!rule || typeof rule !== "object") continue;
+    if (typeof rule.action !== "string" || !wildcard(rule.action, action)) continue;
+    if (typeof rule.resource !== "string" || !wildcard(rule.resource, resource)) continue;
+    if (["allow", "ask", "deny"].includes(rule.effect)) decision = rule.effect;
+  }
+  return decision || fallback;
+}
+function toolPermission(name, args = {}) {
+  const spec = DEFAULTS2[name];
+  if (spec) {
+    const sensitive = ["bash", "write", "edit", "subagent"].includes(name);
+    const fallback = sensitive ? cfg.permission === "auto" ? "allow" : "ask" : "allow";
+    return permissionFor(spec.action, spec.resource(args), fallback);
+  }
+  if (name.startsWith("mcp_")) {
+    return permissionFor(name, "*", cfg.permission === "auto" ? "allow" : "ask");
+  }
+  return "deny";
+}
+function validatePermissionRule(rule) {
+  if (!rule || typeof rule !== "object") throw new Error("invalid permission rule");
+  if (typeof rule.action !== "string" || !/^[a-z*?][a-z0-9_*?-]{0,63}$/i.test(rule.action)) throw new Error("invalid action");
+  if (typeof rule.resource !== "string" || !rule.resource.trim() || rule.resource.length > 300) throw new Error("resource must be 1\u2013300 characters");
+  if (!["allow", "ask", "deny"].includes(rule.effect)) throw new Error("effect must be allow, ask, or deny");
+  return { action: rule.action, resource: rule.resource, effect: rule.effect };
+}
+
+// src/mcp.mjs
+import fs4 from "node:fs";
+import { spawn as spawn2 } from "node:child_process";
+var runtimes = /* @__PURE__ */ new Map();
+var toolIndex = /* @__PURE__ */ new Map();
+var loaded = false;
+var definitions = [];
+var failures = [];
+var configuredNames = [];
+var MAX_SERVERS = 16;
+var MAX_TOOLS = 64;
+var REQUEST_TIMEOUT = 6e4;
+function readConfig(configPath = MCP_FILE) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs4.readFileSync(configPath, "utf8"));
+    try {
+      fs4.chmodSync(configPath, 384);
+    } catch {
+    }
+  } catch (e) {
+    if (e.code === "ENOENT") return {};
+    throw new Error(`cannot read MCP config ${configPath}: ${e.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("MCP config must be a JSON object");
+  const servers = parsed.servers || {};
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) throw new Error('MCP config "servers" must be an object');
+  return servers;
+}
+var safeName = (value) => String(value).replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 48) || "tool";
+function serverEnv(extra = {}) {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!/(API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(key)) env[key] = value;
+  }
+  return { ...env, ...extra };
+}
+var StdioClient = class {
+  constructor(name, spec) {
+    this.name = name;
+    this.child = spawn2(spec.command, spec.args || [], {
+      cwd: spec.cwd || process.cwd(),
+      env: serverEnv(spec.env || {}),
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    this.pending = /* @__PURE__ */ new Map();
+    this.buffer = "";
+    this.nextId = 1;
+    this.closed = false;
+    this.stderr = "";
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk) => this.onData(chunk));
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", (chunk) => {
+      this.stderr = (this.stderr + chunk).slice(-4e3);
+    });
+    this.child.on("error", (error) => this.failAll(error));
+    this.child.on("close", (code) => {
+      this.closed = true;
+      this.failAll(new Error(`MCP server ${this.name} exited (${code})${this.stderr ? ": " + this.stderr.trim() : ""}`));
+    });
+  }
+  onData(chunk) {
+    this.buffer += chunk;
+    if (this.buffer.length > 2e6) {
+      this.buffer = "";
+      this.failAll(new Error(`MCP server ${this.name} sent too much buffered output`));
+      this.child.kill();
+      return;
+    }
+    let at;
+    while ((at = this.buffer.indexOf("\n")) >= 0) {
+      const line = this.buffer.slice(0, at).trim();
+      this.buffer = this.buffer.slice(at + 1);
+      if (!line) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (message.id == null) continue;
+      const waiter = this.pending.get(String(message.id));
+      if (!waiter) continue;
+      clearTimeout(waiter.timer);
+      this.pending.delete(String(message.id));
+      if (message.error) waiter.reject(new Error(message.error.message || JSON.stringify(message.error)));
+      else waiter.resolve(message.result || {});
+    }
+  }
+  failAll(error) {
+    for (const waiter of this.pending.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.pending.clear();
+  }
+  async waitForSpawn() {
+    if (this.closed) throw new Error(`MCP server ${this.name} is not running`);
+    await new Promise((resolve, reject) => {
+      const onSpawn = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (error) => {
+        cleanup();
+        reject(error);
+      };
+      const cleanup = () => {
+        this.child.removeListener("spawn", onSpawn);
+        this.child.removeListener("error", onError);
+      };
+      this.child.once("spawn", onSpawn);
+      this.child.once("error", onError);
+    });
+  }
+  request(method, params = {}, signal = null) {
+    if (this.closed) return Promise.reject(new Error(`MCP server ${this.name} is closed`));
+    if (signal && signal.aborted) return Promise.reject(new Error("aborted"));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const key = String(id);
+      const onAbort = () => {
+        const waiter = this.pending.get(key);
+        if (!waiter) return;
+        clearTimeout(waiter.timer);
+        this.pending.delete(key);
+        reject(new Error("aborted"));
+      };
+      const timer = setTimeout(() => {
+        this.pending.delete(key);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(new Error(`MCP ${method} timed out after ${REQUEST_TIMEOUT / 1e3}s`));
+      }, REQUEST_TIMEOUT);
+      this.pending.set(key, {
+        timer,
+        resolve: (value) => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        reject: (error) => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+          reject(error);
+        }
+      });
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(key);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    });
+  }
+  notify(method, params = {}) {
+    if (this.closed) return;
+    try {
+      this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    } catch {
+    }
+  }
+  async initialize() {
+    await this.waitForSpawn();
+    await this.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "ishcode", version: VERSION }
+    });
+    this.notify("notifications/initialized");
+  }
+  close(force = false) {
+    if (this.closed) return;
+    this.failAll(new Error(`MCP server ${this.name} disconnected`));
+    try {
+      this.child.stdin.end();
+    } catch {
+    }
+    const child = this.child;
+    if (force) {
+      try {
+        child.kill();
+      } catch {
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+      }
+    }, 500);
+    if (timer.unref) timer.unref();
+  }
+};
+function normalizeSchema(schema) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return { type: "object", properties: {} };
+  const result = JSON.parse(JSON.stringify(schema));
+  if (!result.type) result.type = "object";
+  if (result.type === "object" && (!result.properties || typeof result.properties !== "object")) result.properties = {};
+  return result;
+}
+async function getMcpTools(force = false, configPath = MCP_FILE) {
+  if (loaded && !force) return definitions;
+  if (force) closeMcp();
+  loaded = true;
+  definitions = [];
+  toolIndex.clear();
+  failures = [];
+  let servers;
+  try {
+    servers = readConfig(configPath);
+  } catch (error) {
+    failures.push(error.message);
+    return definitions;
+  }
+  const entries = Object.entries(servers).slice(0, MAX_SERVERS);
+  configuredNames = entries.map(([name]) => name);
+  for (const [serverName, spec] of entries) {
+    if (!spec || typeof spec.command !== "string" || !spec.command.trim() || !Array.isArray(spec.args || []) || !(spec.args || []).every((x) => typeof x === "string") || spec.env != null && (typeof spec.env !== "object" || Array.isArray(spec.env) || !Object.values(spec.env).every((x) => typeof x === "string"))) {
+      failures.push(`${serverName}: expected { command: string, args?: string[] }`);
+      continue;
+    }
+    try {
+      let client = runtimes.get(serverName);
+      if (!client || client.closed) {
+        client = new StdioClient(serverName, spec);
+        runtimes.set(serverName, client);
+        await client.initialize();
+      }
+      const listed = await client.request("tools/list", {});
+      for (const tool of listed.tools || []) {
+        if (definitions.length >= MAX_TOOLS) break;
+        if (!tool || typeof tool.name !== "string") continue;
+        const exposedName = `mcp_${safeName(serverName)}_${safeName(tool.name)}`;
+        if (toolIndex.has(exposedName)) {
+          failures.push(`${serverName}/${tool.name}: duplicate normalized tool name`);
+          continue;
+        }
+        const schema = normalizeSchema(tool.inputSchema || tool.input_schema);
+        definitions.push({
+          type: "function",
+          function: {
+            name: exposedName,
+            description: `[MCP ${serverName}] ${String(tool.description || tool.name).slice(0, 1e3)}`,
+            parameters: schema
+          }
+        });
+        toolIndex.set(exposedName, { client, serverName, toolName: tool.name });
+      }
+    } catch (error) {
+      failures.push(`${serverName}: ${error.message}`);
+      const client = runtimes.get(serverName);
+      if (client) {
+        client.close();
+        runtimes.delete(serverName);
+      }
+    }
+  }
+  return definitions;
+}
+function isMcpTool(name) {
+  return toolIndex.has(name);
+}
+async function callMcpTool(name, args, signal) {
+  const info = toolIndex.get(name);
+  if (!info) return { ok: false, text: "Error: MCP tool is no longer available; run /mcp reload" };
+  try {
+    const result = await info.client.request("tools/call", { name: info.toolName, arguments: args || {} }, signal);
+    const text = (result.content || []).map((block) => block && block.type === "text" ? block.text : `[${block && block.type || "content"} result omitted]`).join("\n");
+    const bounded = text.length > 3e4 ? text.slice(0, 3e4) + "\n...[MCP output truncated]" : text;
+    return { ok: !result.isError, text: bounded || "(no text output)" };
+  } catch (error) {
+    return { ok: false, text: `MCP ${info.serverName}/${info.toolName}: ${error.message}` };
+  }
+}
+function mcpStatus() {
+  return { configured: runtimes.size, servers: [...configuredNames], tools: definitions.length, failures: [...failures], configPath: MCP_FILE };
+}
+function closeMcp(force = false) {
+  for (const client of runtimes.values()) client.close(force);
+  runtimes.clear();
+  toolIndex.clear();
+  definitions = [];
+  configuredNames = [];
+  failures = [];
+  loaded = false;
+}
+process.once("exit", () => closeMcp(true));
+
 // src/agent.mjs
 var ask = (q, signal) => new Promise((resolve, reject) => {
   if (signal && signal.aborted) {
@@ -907,13 +1266,15 @@ function recordToolOutput(name, label, ok, text, diff) {
   return 1;
 }
 function system() {
-  let s = `You are ishcode, a terse terminal coding agent. You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.`;
+  const agent = state.session && state.session.agent || "build";
+  const role = agent === "plan" ? "You are in Plan mode. Inspect the project and produce a concise, actionable implementation plan. You are read-only: do not claim to make edits or run commands that modify files." : agent === "explore" ? "You are in Explore mode. Search and read the project to answer the question accurately. Stay read-only and report relevant paths and findings." : "You are in Build mode. Implement the requested change, verify it, and report what changed. For independent codebase analysis, you may delegate a focused read-only task to a Plan or Explore subagent.";
+  let s = `You are ishcode, a terse terminal coding agent. ${role} You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.`;
   for (const f of ["AGENTS.md", "CLAUDE.md"]) {
     try {
       s += `
 
 # ${f}
-` + fs4.readFileSync(f, "utf8").slice(0, 8e3);
+` + fs5.readFileSync(f, "utf8").slice(0, 8e3);
       break;
     } catch {
     }
@@ -924,6 +1285,39 @@ function buildMessages() {
   const m = state.session.messages;
   const n = m.length;
   return m.map((x, i) => x.role === "tool" && i < n - 8 && typeof x.content === "string" && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + "\n...[old output trimmed]" } : x);
+}
+async function runSubagent(args, signal) {
+  if (state.subagentDepth >= 1) return { ok: false, text: "Subagents cannot start nested subagents" };
+  const task = String(args.task || "").trim();
+  if (!task) return { ok: false, text: "Subagent task must not be empty" };
+  const agent = args.agent === "plan" ? "plan" : "explore";
+  const parentSession = state.session, parentCtx = state.lastCtx, parentDepth = state.subagentDepth;
+  const oldCwd = process.cwd();
+  const child = { id: Date.now().toString(36) + "-child", cwd: parentSession.cwd || oldCwd, title: `${agent}: ${task.slice(0, 48)}`, agent, messages: [{ role: "user", content: task.slice(0, 12e3) }] };
+  state.session = child;
+  state.lastCtx = 0;
+  state.subagentDepth = parentDepth + 1;
+  try {
+    if (child.cwd !== oldCwd) process.chdir(child.cwd);
+  } catch {
+  }
+  setQuiet(true);
+  try {
+    await runTurn(signal);
+    const last = child.messages[child.messages.length - 1];
+    return { ok: !!last && last.role === "assistant", text: last && last.role === "assistant" ? String(last.content || "").slice(0, 12e3) : "Subagent returned no final response" };
+  } catch (error) {
+    return { ok: false, text: `Subagent failed: ${error.message}` };
+  } finally {
+    setQuiet(false);
+    try {
+      if (process.cwd() !== oldCwd) process.chdir(oldCwd);
+    } catch {
+    }
+    state.session = parentSession;
+    state.lastCtx = parentCtx;
+    state.subagentDepth = parentDepth;
+  }
 }
 async function compact(signal) {
   const m = state.session.messages;
@@ -965,7 +1359,11 @@ async function runTurn(signal) {
     let text = "", pending = "", usage = null, shown = false;
     const calls = [];
     const t1 = Date.now();
-    const body = { model: cfg.model, messages: [{ role: "system", content: system() }, ...buildMessages()], tools: TOOLS, stream: true, usage: { include: true } };
+    const agent = state.session.agent || "build";
+    const mcpTools = agent === "build" ? await getMcpTools() : [];
+    const availableTools = toolsForAgent(agent, mcpTools);
+    const availableNames = new Set(availableTools.map((t) => t.function.name));
+    const body = { model: cfg.model, messages: [{ role: "system", content: system() }, ...buildMessages()], tools: availableTools, stream: true, usage: { include: true } };
     if (cfg.effort) body.reasoning = { effort: cfg.effort };
     const first = () => {
       if (!shown) {
@@ -1043,16 +1441,23 @@ async function runTurn(signal) {
 `);
       let r;
       if (parseErr) r = { ok: false, text: "Error: invalid JSON arguments: " + parseErr.message };
-      else if (cfg.permission === "ask" && ["bash", "write", "edit"].includes(c.name)) {
-        if (!state.rl) r = { ok: false, text: "Permission denied in one-shot mode; rerun with --yes to allow mutating tools" };
-        else {
-          const ans = (await ask(` ${amber("allow?")} ${dim("[Y/n]")} `, signal)).trim().toLowerCase();
-          if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+      else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
+      else {
+        const decision = toolPermission(c.name, a);
+        if (decision === "deny") r = { ok: false, text: `Permission denied by policy for ${c.name}` };
+        else if (decision === "ask") {
+          if (!state.rl) r = { ok: false, text: "Permission requires interactive approval; configure an allow rule or run interactively" };
+          else {
+            const ans = (await ask(` ${amber("allow")} ${amber(c.name)} ${dim("[Y/n]")} `, signal)).trim().toLowerCase();
+            if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+          }
         }
       }
       if (!r) {
         spinStart("running");
-        r = await execTool(c.name, a, signal);
+        if (c.name === "subagent") r = await runSubagent(a, signal);
+        else if (isMcpTool(c.name)) r = await callMcpTool(c.name, a, signal);
+        else r = await execTool(c.name, a, signal);
         spinStop();
       }
       const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
@@ -1086,6 +1491,63 @@ async function runTurn(signal) {
 `);
 }
 
+// src/worktree.mjs
+import fs6 from "node:fs";
+import path4 from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+function git(args, cwd = process.cwd()) {
+  try {
+    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch (error) {
+    const text = error.stderr ? String(error.stderr).trim() : error.message;
+    throw new Error(text || "git command failed");
+  }
+}
+function listWorktrees(cwd = process.cwd()) {
+  const output = git(["worktree", "list", "--porcelain"], cwd);
+  const result = [];
+  let current = null;
+  for (const line of output.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      if (current) result.push(current);
+      current = { path: line.slice(9), branch: "", head: "", bare: false, detached: false };
+    } else if (current && line.startsWith("branch ")) current.branch = line.slice(7).replace(/^refs\/heads\//, "");
+    else if (current && line.startsWith("HEAD ")) current.head = line.slice(5);
+    else if (current && line === "bare") current.bare = true;
+    else if (current && line === "detached") current.detached = true;
+  }
+  if (current) result.push(current);
+  return result;
+}
+function createWorktree(name, cwd = process.cwd()) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/.test(name)) throw new Error("name must be 1\u201340 letters, digits, dots, dashes, or underscores");
+  const root = git(["rev-parse", "--show-toplevel"], cwd);
+  const parent = path4.dirname(root);
+  const destination = path4.join(parent, `${path4.basename(root)}-ish-${name}`);
+  if (fs6.existsSync(destination)) throw new Error(`destination already exists: ${destination}`);
+  const branch = `ishcode/${name}`;
+  const exists = spawnSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: root, stdio: "ignore" }).status === 0;
+  const args = exists ? ["worktree", "add", destination, branch] : ["worktree", "add", "-b", branch, destination, "HEAD"];
+  git(args, root);
+  return { path: destination, branch };
+}
+function removeWorktree(target, cwd = process.cwd()) {
+  const root = git(["rev-parse", "--show-toplevel"], cwd);
+  const entries = listWorktrees(root);
+  const mainPath = entries.length ? path4.resolve(entries[0].path) : path4.resolve(root);
+  const requested = path4.resolve(cwd, target);
+  const entry = entries.find((item) => path4.resolve(item.path) === requested);
+  if (!entry) throw new Error("path is not a registered Git worktree");
+  if (path4.resolve(entry.path) === mainPath) throw new Error("refusing to remove the main checkout");
+  if (!fs6.existsSync(entry.path)) throw new Error("worktree directory does not exist");
+  git(["worktree", "remove", entry.path], root);
+  return entry;
+}
+function isWorktree(pathname, cwd = process.cwd()) {
+  const requested = path4.resolve(cwd, pathname);
+  return listWorktrees(cwd).some((item) => path4.resolve(item.path) === requested);
+}
+
 // src/main.mjs
 var INIT = "Inspect this project (list the structure, read the key files) and write a concise AGENTS.md in the project root covering: what it is, how to build/test/run, layout, and conventions. Keep it under 40 lines.";
 function initTabs() {
@@ -1094,11 +1556,19 @@ function initTabs() {
   state.activeTab = 0;
   state.session = s;
 }
+function activateSession(session) {
+  if (!["build", "plan", "explore"].includes(session.agent)) session.agent = "build";
+  try {
+    if (session.cwd && fs7.statSync(session.cwd).isDirectory()) process.chdir(session.cwd);
+  } catch {
+  }
+}
 function switchTab(idx) {
   if (idx < 0 || idx >= state.tabs.length) return false;
   saveSession();
   state.activeTab = idx;
   state.session = state.tabs[idx];
+  activateSession(state.session);
   state.lastCtx = 0;
   return true;
 }
@@ -1110,7 +1580,7 @@ function showPrompt() {
   const ctx = state.lastCtx ? "  " + dim(fmtK(state.lastCtx) + (state.ctxMax ? ` (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : "")) : "";
   const tab = state.tabs.length > 1 ? " " + dim(`\xB7 tab ${state.activeTab + 1}/${state.tabs.length}`) : "";
   const prov = isAnthropic() ? " " + dim("\xB7 anthropic") : "";
-  const meta = `${purple("\u2503")} ${purple("Build")} ${dim("\xB7 " + shortModel())}${prov}${cfg.effort ? " " + dim("\xB7") + " " + amber(cfg.effort) : ""}${cfg.permission === "ask" ? " " + dim("\xB7 ask") : ""}${tab}${ctx}`;
+  const meta = `${purple("\u2503")} ${purple((state.session.agent || "build")[0].toUpperCase() + (state.session.agent || "build").slice(1))} ${dim("\xB7 " + shortModel())}${prov}${cfg.effort ? " " + dim("\xB7") + " " + amber(cfg.effort) : ""}${cfg.permission === "ask" ? " " + dim("\xB7 ask") : ""}${tab}${ctx}`;
   out("\n\n" + meta + "\x1B[1A\r");
   state.rl.setPrompt(purple("\u2503") + " ");
   state.rl.prompt();
@@ -1122,6 +1592,10 @@ var HELP = [
   ["/export [md|json] [path]", "export the active conversation"],
   ["/retry", "retry the last unanswered request"],
   ["/clear", "clear the terminal screen without resetting chat"],
+  ["/agent [build|plan|explore]", "switch agent profile for this session"],
+  ["/policy [list|add|clear]", "manage allow/ask/deny tool rules"],
+  ["/mcp [reload]", "inspect or reload local stdio MCP servers"],
+  ["/worktree <list|create|open|remove>", "isolate work in a Git worktree"],
   ["/tabs", "list open session tabs"],
   ["/tab <new|next|prev|n|close>", "manage session tabs"],
   ["/provider <auto|openai|anthropic>", "switch API provider"],
@@ -1144,6 +1618,10 @@ var PALETTE = [
   ["/export md", "export conversation as Markdown"],
   ["/retry", "retry unanswered request"],
   ["/clear", "clear terminal screen"],
+  ["/agent", "switch Build, Plan, or Explore mode"],
+  ["/policy", "view tool permission rules"],
+  ["/mcp", "view MCP server status"],
+  ["/worktree list", "list Git worktrees"],
   ["/out", "expand last tool output"],
   ["/tabs", "list session tabs"],
   ["/tab new", "open new session tab"],
@@ -1231,8 +1709,118 @@ var cmdStatus = (arg, say) => {
   say(`${bold("ishcode")} ${VERSION} ${dim("\xB7 " + safeTerminal(process.cwd()))}`);
   say(`model: ${green(safeTerminal(cfg.model))} ${dim("\xB7 provider: " + (isAnthropic() ? "Anthropic" : "OpenAI-compatible"))}`);
   say(`permission: ${amber(cfg.permission)} ${dim("\xB7 API key: " + (activeKey() ? "configured" : "missing"))}`);
-  say(`context: ${context} ${dim("\xB7 messages: " + state.session.messages.length)}`);
+  say(`agent: ${green(state.session.agent || "build")} ${dim("\xB7 context: " + context + " \xB7 messages: " + state.session.messages.length)}`);
   say(`session: ${safeTerminal(state.session.title || "(untitled)")} ${dim("\xB7 " + state.session.id)}`);
+};
+var cmdAgent = (arg, say) => {
+  const roles = ["build", "plan", "explore"];
+  if (!arg) {
+    say(`agent: ${green(state.session.agent || "build")} ${dim("\xB7 available: " + roles.join(", "))}`);
+    return;
+  }
+  if (!roles.includes(arg.toLowerCase())) {
+    say(red("usage: /agent build|plan|explore"));
+    return;
+  }
+  state.session.agent = arg.toLowerCase();
+  saveSession();
+  say(`agent set to ${green(state.session.agent)}`);
+};
+var cmdPolicy = (arg, say) => {
+  if (!arg || arg === "list") {
+    say(`default: ${amber(cfg.permission)} ${dim("(mutating tools and MCP calls)")}`);
+    const rules2 = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
+    if (!rules2.length) say(dim("no explicit rules; read-only tools are allowed"));
+    rules2.forEach((r, i) => say(`${String(i + 1).padStart(2)} ${safeTerminal(r.action)} ${safeTerminal(r.effect)} ${safeTerminal(r.resource)}`));
+    return;
+  }
+  if (arg === "clear") {
+    persist("permissionRules", []);
+    say(dim("permission rules cleared"));
+    return;
+  }
+  const match = arg.match(/^add\s+(\S+)\s+(allow|ask|deny)\s+([\s\S]+)$/i);
+  if (!match) {
+    say(red("usage: /policy add <action> <allow|ask|deny> <resource>"));
+    return;
+  }
+  const rule = validatePermissionRule({ action: match[1], effect: match[2].toLowerCase(), resource: match[3].trim() });
+  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules.slice() : [];
+  rules.push(rule);
+  persist("permissionRules", rules);
+  say(`added ${amber(rule.action)} ${green(rule.effect)} ${safeTerminal(rule.resource)}`);
+};
+var cmdMcp = async (arg, say) => {
+  if (arg && arg !== "reload") {
+    say(red("usage: /mcp [reload]"));
+    return;
+  }
+  await getMcpTools(arg === "reload");
+  const info = mcpStatus();
+  say(`config: ${safeTerminal(info.configPath)}`);
+  say(`servers: ${info.servers.length ? info.servers.map(safeTerminal).join(", ") : "none"} ${dim("\xB7 tools: " + info.tools)}`);
+  info.failures.forEach((error) => say(red(safeTerminal(error))));
+  if (!info.servers.length) say(dim("create the servers map in mcp.json, then run /mcp reload"));
+};
+var openWorktreeTab = (target) => {
+  saveSession();
+  process.chdir(target);
+  const session = newSession();
+  state.tabs.push(session);
+  state.activeTab = state.tabs.length - 1;
+  state.session = session;
+  state.lastCtx = 0;
+};
+var cmdWorktree = async (arg, say) => {
+  const [sub = "list", ...parts] = arg.trim().split(/\s+/);
+  const value = parts.join(" ").trim();
+  if (sub === "list") {
+    const entries = listWorktrees();
+    entries.forEach((entry, i) => say(`${amber(String(i + 1))} ${safeTerminal(entry.branch || "(detached)")} ${dim(entry.path)}`));
+  } else if (sub === "create") {
+    if (!value) {
+      say(red("usage: /worktree create <name>"));
+      return;
+    }
+    const result = createWorktree(value);
+    openWorktreeTab(result.path);
+    say(`created ${green(result.branch)} ${dim("\xB7 opened new tab at " + result.path)}`);
+  } else if (sub === "open") {
+    if (!value) {
+      say(red("usage: /worktree open <path>"));
+      return;
+    }
+    const target = path5.resolve(process.cwd(), value);
+    if (!isWorktree(target)) {
+      say(red("not a registered Git worktree"));
+      return;
+    }
+    openWorktreeTab(target);
+    say(`opened worktree ${dim(target)}`);
+  } else if (sub === "remove") {
+    if (!value) {
+      say(red("usage: /worktree remove <path-or-branch>"));
+      return;
+    }
+    const entries = listWorktrees();
+    const targetPath = path5.resolve(process.cwd(), value);
+    const entry = entries.find((item) => path5.resolve(item.path) === targetPath || item.branch === value);
+    if (!entry) {
+      say(red("worktree not found"));
+      return;
+    }
+    if (path5.resolve(process.cwd()) === path5.resolve(entry.path)) {
+      say(red("switch to another worktree before removing the active one"));
+      return;
+    }
+    const answer = (await ask(` ${amber("remove worktree")} ${dim(entry.path)} ${dim("[y/N]")} `)).trim().toLowerCase();
+    if (answer !== "y" && answer !== "yes") {
+      say(dim("cancelled"));
+      return;
+    }
+    removeWorktree(entry.path);
+    say(`removed ${dim(entry.path)}`);
+  } else say(red("usage: /worktree list|create <name>|open <path>|remove <path-or-branch>"));
 };
 var cmdExport = (arg, say) => {
   let format = "md", destination = arg.trim();
@@ -1242,7 +1830,7 @@ var cmdExport = (arg, say) => {
     destination = destination.slice(match[0].length).trim();
   } else if (/\.json$/i.test(destination)) format = "json";
   const file = exportSession(state.session, format, destination || void 0);
-  say(`exported ${format} to ${safeTerminal(path4.relative(process.cwd(), file) || file)}`);
+  say(`exported ${format} to ${safeTerminal(path5.relative(process.cwd(), file) || file)}`);
 };
 var cmdClear = () => {
   if (process.stdout.isTTY) out("\x1B[2J\x1B[H");
@@ -1283,6 +1871,7 @@ var cmdTab = async (arg, say) => {
       state.tabs.splice(state.activeTab, 1);
       state.activeTab = Math.min(state.activeTab, state.tabs.length - 1);
       state.session = state.tabs[state.activeTab];
+      activateSession(state.session);
       state.lastCtx = 0;
       say(`closed \xB7 now on tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
     }
@@ -1369,6 +1958,7 @@ var cmdResume = (arg, say) => {
   saveSession();
   state.session = s;
   state.tabs[state.activeTab] = s;
+  activateSession(s);
   state.lastCtx = 0;
   say(`resumed ${green(safeTerminal(s.title || s.id))} ${dim("(" + s.messages.length + " messages)")}`);
 };
@@ -1381,6 +1971,10 @@ var COMMANDS = {
   help: cmdHelp,
   out: cmdOut,
   status: cmdStatus,
+  agent: cmdAgent,
+  policy: cmdPolicy,
+  mcp: cmdMcp,
+  worktree: cmdWorktree,
   export: cmdExport,
   clear: cmdClear,
   tabs: cmdTabs,
@@ -1402,11 +1996,12 @@ async function main() {
   const rawArgs = process.argv.slice(2);
   if (rawArgs[0] === "-h" || rawArgs[0] === "--help") {
     out(`ishcode ${VERSION}
-usage: ishcode [--model ID] [--no-color]                 interactive
-       ishcode [--yes] [--model ID] [--no-color] "prompt" one-shot
+usage: ishcode [--model ID] [--agent ROLE] [--no-color]                 interactive
+       ishcode [--yes] [--model ID] [--agent ROLE] [--no-color] "prompt" one-shot
 
 --yes         allow bash/write/edit tools in one-shot mode (default: denied)
 --model ID    use a model for this run (default: ${cfg.model})
+--agent ROLE  use build, plan, or explore for this run
 --no-color    disable ANSI colors (also supported via NO_COLOR)
 --version     print version
 
@@ -1419,11 +2014,20 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
 `);
     return;
   }
-  let oneShotYes = false, promptArgs = [], parsingOptions = true;
+  let oneShotYes = false, promptArgs = [], parsingOptions = true, initialAgent = "";
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
     if (parsingOptions && a === "--yes") {
       oneShotYes = true;
+      continue;
+    }
+    if (parsingOptions && a === "--agent") {
+      if (!["build", "plan", "explore"].includes((rawArgs[i + 1] || "").toLowerCase())) {
+        out("usage: --agent build|plan|explore\n");
+        process.exitCode = 2;
+        return;
+      }
+      initialAgent = rawArgs[++i].toLowerCase();
       continue;
     }
     if (parsingOptions && a === "--no-color") {
@@ -1448,6 +2052,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     parsingOptions = false;
     promptArgs.push(a);
   }
+  if (initialAgent) state.session.agent = initialAgent;
   if (oneShotYes && !promptArgs.length) {
     out("--yes is only valid with a one-shot prompt\n");
     process.exitCode = 2;
@@ -1475,7 +2080,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
   }
   let hist = [];
   try {
-    hist = fs5.readFileSync(HIST_FILE, "utf8").split("\n").filter(Boolean).slice(-200).reverse();
+    hist = fs7.readFileSync(HIST_FILE, "utf8").split("\n").filter(Boolean).slice(-200).reverse();
   } catch {
   }
   state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist });
@@ -1556,8 +2161,8 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     }
     if (!/^\/key(\s|$)/.test(line)) {
       try {
-        fs5.mkdirSync(path4.dirname(HIST_FILE), { recursive: true });
-        fs5.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
+        fs7.mkdirSync(path5.dirname(HIST_FILE), { recursive: true });
+        fs7.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
       } catch {
       }
     }

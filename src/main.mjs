@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { cfg, persist, state, VERSION, HOME, HIST_FILE, isAnthropic, activeKey, shortModel } from './config.mjs';
+import { cfg, persist, state, VERSION, HOME, HIST_FILE, MCP_FILE, isAnthropic, activeKey, shortModel } from './config.mjs';
 import { out, cols, purple, green, amber, dim, red, bold, fmtK, panel, safeTerminal, spinStart, spinStop } from './term.mjs';
 import { getModels, ctxLenFor } from './api.mjs';
 import { newSession, saveSession, listSessions, exportSession } from './session.mjs';
 import { runTurn, compact, ask } from './agent.mjs';
 import { run, undo, expandMentions } from './tools.mjs';
+import { validatePermissionRule } from './permissions.mjs';
+import { getMcpTools, mcpStatus } from './mcp.mjs';
+import { createWorktree, listWorktrees, removeWorktree, isWorktree } from './worktree.mjs';
 
 const INIT = 'Inspect this project (list the structure, read the key files) and write a concise AGENTS.md in the project root covering: what it is, how to build/test/run, layout, and conventions. Keep it under 40 lines.';
 
@@ -16,11 +19,16 @@ function initTabs() {
   state.activeTab = 0;
   state.session = s;
 }
+function activateSession(session) {
+  if (!['build', 'plan', 'explore'].includes(session.agent)) session.agent = 'build';
+  try { if (session.cwd && fs.statSync(session.cwd).isDirectory()) process.chdir(session.cwd); } catch {}
+}
 function switchTab(idx) {
   if (idx < 0 || idx >= state.tabs.length) return false;
   saveSession();
   state.activeTab = idx;
   state.session = state.tabs[idx];
+  activateSession(state.session);
   state.lastCtx = 0;
   return true;
 }
@@ -32,7 +40,7 @@ function showPrompt() {
   const ctx = state.lastCtx ? '  ' + dim(fmtK(state.lastCtx) + (state.ctxMax ? ` (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : '')) : '';
   const tab = state.tabs.length > 1 ? ' ' + dim(`· tab ${state.activeTab + 1}/${state.tabs.length}`) : '';
   const prov = isAnthropic() ? ' ' + dim('· anthropic') : '';
-  const meta = `${purple('┃')} ${purple('Build')} ${dim('· ' + shortModel())}${prov}${cfg.effort ? ' ' + dim('·') + ' ' + amber(cfg.effort) : ''}${cfg.permission === 'ask' ? ' ' + dim('· ask') : ''}${tab}${ctx}`;
+  const meta = `${purple('┃')} ${purple((state.session.agent || 'build')[0].toUpperCase() + (state.session.agent || 'build').slice(1))} ${dim('· ' + shortModel())}${prov}${cfg.effort ? ' ' + dim('·') + ' ' + amber(cfg.effort) : ''}${cfg.permission === 'ask' ? ' ' + dim('· ask') : ''}${tab}${ctx}`;
   out('\n\n' + meta + '\x1b[1A\r');
   state.rl.setPrompt(purple('┃') + ' '); state.rl.prompt();
 }
@@ -44,6 +52,10 @@ const HELP = [
   ['/export [md|json] [path]', 'export the active conversation'],
   ['/retry', 'retry the last unanswered request'],
   ['/clear', 'clear the terminal screen without resetting chat'],
+  ['/agent [build|plan|explore]', 'switch agent profile for this session'],
+  ['/policy [list|add|clear]', 'manage allow/ask/deny tool rules'],
+  ['/mcp [reload]', 'inspect or reload local stdio MCP servers'],
+  ['/worktree <list|create|open|remove>', 'isolate work in a Git worktree'],
   ['/tabs', 'list open session tabs'],
   ['/tab <new|next|prev|n|close>', 'manage session tabs'],
   ['/provider <auto|openai|anthropic>', 'switch API provider'],
@@ -67,6 +79,10 @@ const PALETTE = [
   ['/export md', 'export conversation as Markdown'],
   ['/retry', 'retry unanswered request'],
   ['/clear', 'clear terminal screen'],
+  ['/agent', 'switch Build, Plan, or Explore mode'],
+  ['/policy', 'view tool permission rules'],
+  ['/mcp', 'view MCP server status'],
+  ['/worktree list', 'list Git worktrees'],
   ['/out', 'expand last tool output'],
   ['/tabs', 'list session tabs'],
   ['/tab new', 'open new session tab'],
@@ -130,8 +146,81 @@ const cmdStatus = (arg, say) => {
   say(`${bold('ishcode')} ${VERSION} ${dim('· ' + safeTerminal(process.cwd()))}`);
   say(`model: ${green(safeTerminal(cfg.model))} ${dim('· provider: ' + (isAnthropic() ? 'Anthropic' : 'OpenAI-compatible'))}`);
   say(`permission: ${amber(cfg.permission)} ${dim('· API key: ' + (activeKey() ? 'configured' : 'missing'))}`);
-  say(`context: ${context} ${dim('· messages: ' + state.session.messages.length)}`);
+  say(`agent: ${green(state.session.agent || 'build')} ${dim('· context: ' + context + ' · messages: ' + state.session.messages.length)}`);
   say(`session: ${safeTerminal(state.session.title || '(untitled)')} ${dim('· ' + state.session.id)}`);
+};
+const cmdAgent = (arg, say) => {
+  const roles = ['build', 'plan', 'explore'];
+  if (!arg) { say(`agent: ${green(state.session.agent || 'build')} ${dim('· available: ' + roles.join(', '))}`); return; }
+  if (!roles.includes(arg.toLowerCase())) { say(red('usage: /agent build|plan|explore')); return; }
+  state.session.agent = arg.toLowerCase();
+  saveSession();
+  say(`agent set to ${green(state.session.agent)}`);
+};
+const cmdPolicy = (arg, say) => {
+  if (!arg || arg === 'list') {
+    say(`default: ${amber(cfg.permission)} ${dim('(mutating tools and MCP calls)')}`);
+    const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
+    if (!rules.length) say(dim('no explicit rules; read-only tools are allowed'));
+    rules.forEach((r, i) => say(`${String(i + 1).padStart(2)} ${safeTerminal(r.action)} ${safeTerminal(r.effect)} ${safeTerminal(r.resource)}`));
+    return;
+  }
+  if (arg === 'clear') { persist('permissionRules', []); say(dim('permission rules cleared')); return; }
+  const match = arg.match(/^add\s+(\S+)\s+(allow|ask|deny)\s+([\s\S]+)$/i);
+  if (!match) { say(red('usage: /policy add <action> <allow|ask|deny> <resource>')); return; }
+  const rule = validatePermissionRule({ action: match[1], effect: match[2].toLowerCase(), resource: match[3].trim() });
+  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules.slice() : [];
+  rules.push(rule);
+  persist('permissionRules', rules);
+  say(`added ${amber(rule.action)} ${green(rule.effect)} ${safeTerminal(rule.resource)}`);
+};
+const cmdMcp = async (arg, say) => {
+  if (arg && arg !== 'reload') { say(red('usage: /mcp [reload]')); return; }
+  await getMcpTools(arg === 'reload');
+  const info = mcpStatus();
+  say(`config: ${safeTerminal(info.configPath)}`);
+  say(`servers: ${info.servers.length ? info.servers.map(safeTerminal).join(', ') : 'none'} ${dim('· tools: ' + info.tools)}`);
+  info.failures.forEach(error => say(red(safeTerminal(error))));
+  if (!info.servers.length) say(dim('create the servers map in mcp.json, then run /mcp reload'));
+};
+const openWorktreeTab = target => {
+  saveSession();
+  process.chdir(target);
+  const session = newSession();
+  state.tabs.push(session);
+  state.activeTab = state.tabs.length - 1;
+  state.session = session;
+  state.lastCtx = 0;
+};
+const cmdWorktree = async (arg, say) => {
+  const [sub = 'list', ...parts] = arg.trim().split(/\s+/);
+  const value = parts.join(' ').trim();
+  if (sub === 'list') {
+    const entries = listWorktrees();
+    entries.forEach((entry, i) => say(`${amber(String(i + 1))} ${safeTerminal(entry.branch || '(detached)')} ${dim(entry.path)}`));
+  } else if (sub === 'create') {
+    if (!value) { say(red('usage: /worktree create <name>')); return; }
+    const result = createWorktree(value);
+    openWorktreeTab(result.path);
+    say(`created ${green(result.branch)} ${dim('· opened new tab at ' + result.path)}`);
+  } else if (sub === 'open') {
+    if (!value) { say(red('usage: /worktree open <path>')); return; }
+    const target = path.resolve(process.cwd(), value);
+    if (!isWorktree(target)) { say(red('not a registered Git worktree')); return; }
+    openWorktreeTab(target);
+    say(`opened worktree ${dim(target)}`);
+  } else if (sub === 'remove') {
+    if (!value) { say(red('usage: /worktree remove <path-or-branch>')); return; }
+    const entries = listWorktrees();
+    const targetPath = path.resolve(process.cwd(), value);
+    const entry = entries.find(item => path.resolve(item.path) === targetPath || item.branch === value);
+    if (!entry) { say(red('worktree not found')); return; }
+    if (path.resolve(process.cwd()) === path.resolve(entry.path)) { say(red('switch to another worktree before removing the active one')); return; }
+    const answer = (await ask(` ${amber('remove worktree')} ${dim(entry.path)} ${dim('[y/N]')} `)).trim().toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') { say(dim('cancelled')); return; }
+    removeWorktree(entry.path);
+    say(`removed ${dim(entry.path)}`);
+  } else say(red('usage: /worktree list|create <name>|open <path>|remove <path-or-branch>'));
 };
 const cmdExport = (arg, say) => {
   let format = 'md', destination = arg.trim();
@@ -174,6 +263,7 @@ const cmdTab = async (arg, say) => {
       state.tabs.splice(state.activeTab, 1);
       state.activeTab = Math.min(state.activeTab, state.tabs.length - 1);
       state.session = state.tabs[state.activeTab];
+      activateSession(state.session);
       state.lastCtx = 0;
       say(`closed · now on tab ${amber(String(state.activeTab + 1))}/${state.tabs.length}`);
     }
@@ -215,7 +305,7 @@ const cmdResume = (arg, say) => {
   if (!arg) { if (!all.length) say(dim('no saved sessions')); all.forEach((s, i) => say(`${amber(String(i + 1))} ${safeTerminal(s.title || '(untitled)')} ${dim('· ' + s.messages.length + ' msgs · ' + safeTerminal(s.cwd))}`)); return; }
   const s = all[parseInt(arg, 10) - 1];
   if (!s) { say(red('no such session')); return; }
-  saveSession(); state.session = s; state.tabs[state.activeTab] = s; state.lastCtx = 0; say(`resumed ${green(safeTerminal(s.title || s.id))} ${dim('(' + s.messages.length + ' messages)')}`);
+  saveSession(); state.session = s; state.tabs[state.activeTab] = s; activateSession(s); state.lastCtx = 0; say(`resumed ${green(safeTerminal(s.title || s.id))} ${dim('(' + s.messages.length + ' messages)')}`);
 };
 const cmdExit = (arg, say) => { saveSession(); out('\x1b[?25h\n'); process.exit(0); };
 
@@ -223,6 +313,10 @@ const COMMANDS = {
   help: cmdHelp,
   out: cmdOut,
   status: cmdStatus,
+  agent: cmdAgent,
+  policy: cmdPolicy,
+  mcp: cmdMcp,
+  worktree: cmdWorktree,
   export: cmdExport,
   clear: cmdClear,
   tabs: cmdTabs,
@@ -243,12 +337,16 @@ const COMMANDS = {
 
 async function main() {
   const rawArgs = process.argv.slice(2);
-  if (rawArgs[0] === '-h' || rawArgs[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode [--model ID] [--no-color]                 interactive\n       ishcode [--yes] [--model ID] [--no-color] "prompt" one-shot\n\n--yes         allow bash/write/edit tools in one-shot mode (default: denied)\n--model ID    use a model for this run (default: ${cfg.model})\n--no-color    disable ANSI colors (also supported via NO_COLOR)\n--version     print version\n\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
+  if (rawArgs[0] === '-h' || rawArgs[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode [--model ID] [--agent ROLE] [--no-color]                 interactive\n       ishcode [--yes] [--model ID] [--agent ROLE] [--no-color] "prompt" one-shot\n\n--yes         allow bash/write/edit tools in one-shot mode (default: denied)\n--model ID    use a model for this run (default: ${cfg.model})\n--agent ROLE  use build, plan, or explore for this run\n--no-color    disable ANSI colors (also supported via NO_COLOR)\n--version     print version\n\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
   if (rawArgs[0] === '--version' || rawArgs[0] === '-v') { out(`ishcode ${VERSION}\n`); return; }
-  let oneShotYes = false, promptArgs = [], parsingOptions = true;
+  let oneShotYes = false, promptArgs = [], parsingOptions = true, initialAgent = '';
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
     if (parsingOptions && a === '--yes') { oneShotYes = true; continue; }
+    if (parsingOptions && a === '--agent') {
+      if (!['build', 'plan', 'explore'].includes((rawArgs[i + 1] || '').toLowerCase())) { out('usage: --agent build|plan|explore\n'); process.exitCode = 2; return; }
+      initialAgent = rawArgs[++i].toLowerCase(); continue;
+    }
     if (parsingOptions && a === '--no-color') { process.env.NO_COLOR = '1'; continue; }
     if (parsingOptions && a === '--model') {
       if (!rawArgs[i + 1]) { out('missing value for --model\n'); process.exitCode = 2; return; }
@@ -258,6 +356,7 @@ async function main() {
     parsingOptions = false;
     promptArgs.push(a);
   }
+  if (initialAgent) state.session.agent = initialAgent;
   if (oneShotYes && !promptArgs.length) { out('--yes is only valid with a one-shot prompt\n'); process.exitCode = 2; return; }
   if (promptArgs.length) {
     if (oneShotYes) cfg.permission = 'auto';

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HOME, SESS_DIR, state } from './config.mjs';
 
-export function newSession() { return { id: Date.now().toString(36), cwd: process.cwd(), title: '', messages: [] }; }
+export function newSession() { return { id: Date.now().toString(36), cwd: process.cwd(), title: '', agent: 'build', messages: [] }; }
 
 function atomicPrivateWrite(dest, content) {
   fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
