@@ -4,7 +4,7 @@ import readline from 'node:readline';
 import { cfg, persist, state, VERSION, HOME, HIST_FILE, isAnthropic, activeKey, shortModel } from './config.mjs';
 import { out, cols, purple, green, amber, dim, red, bold, fmtK, panel, safeTerminal, spinStart, spinStop } from './term.mjs';
 import { getModels, ctxLenFor } from './api.mjs';
-import { newSession, saveSession, listSessions } from './session.mjs';
+import { newSession, saveSession, listSessions, exportSession } from './session.mjs';
 import { runTurn, compact, ask } from './agent.mjs';
 import { run, undo, expandMentions } from './tools.mjs';
 
@@ -40,6 +40,10 @@ function showPrompt() {
 const HELP = [
   ['/menu', 'command palette (pick by number)'],
   ['/out [n|last]', 'expand recent tool output'],
+  ['/status', 'show active model, context, session, and permission status'],
+  ['/export [md|json] [path]', 'export the active conversation'],
+  ['/retry', 'retry the last unanswered request'],
+  ['/clear', 'clear the terminal screen without resetting chat'],
   ['/tabs', 'list open session tabs'],
   ['/tab <new|next|prev|n|close>', 'manage session tabs'],
   ['/provider <auto|openai|anthropic>', 'switch API provider'],
@@ -59,6 +63,10 @@ const HELP = [
 ];
 
 const PALETTE = [
+  ['/status', 'show current run and session status'],
+  ['/export md', 'export conversation as Markdown'],
+  ['/retry', 'retry unanswered request'],
+  ['/clear', 'clear terminal screen'],
   ['/out', 'expand last tool output'],
   ['/tabs', 'list session tabs'],
   ['/tab new', 'open new session tab'],
@@ -117,6 +125,26 @@ async function command(line) {
 
 const cmdHelp = (arg, say) => { out('\n'); HELP.forEach(([c, d]) => say(`${amber(c.padEnd(32))}${dim(d)}`)); };
 const cmdOut = (arg, say) => { printToolOutput(arg); };
+const cmdStatus = (arg, say) => {
+  const context = state.lastCtx ? `${fmtK(state.lastCtx)} tokens${state.ctxMax ? ` / ${fmtK(state.ctxMax)} (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : ''}` : 'not measured yet';
+  say(`${bold('ishcode')} ${VERSION} ${dim('· ' + safeTerminal(process.cwd()))}`);
+  say(`model: ${green(safeTerminal(cfg.model))} ${dim('· provider: ' + (isAnthropic() ? 'Anthropic' : 'OpenAI-compatible'))}`);
+  say(`permission: ${amber(cfg.permission)} ${dim('· API key: ' + (activeKey() ? 'configured' : 'missing'))}`);
+  say(`context: ${context} ${dim('· messages: ' + state.session.messages.length)}`);
+  say(`session: ${safeTerminal(state.session.title || '(untitled)')} ${dim('· ' + state.session.id)}`);
+};
+const cmdExport = (arg, say) => {
+  let format = 'md', destination = arg.trim();
+  const match = destination.match(/^(md|json)(?:\s+|$)/i);
+  if (match) { format = match[1].toLowerCase(); destination = destination.slice(match[0].length).trim(); }
+  else if (/\.json$/i.test(destination)) format = 'json';
+  const file = exportSession(state.session, format, destination || undefined);
+  say(`exported ${format} to ${safeTerminal(path.relative(process.cwd(), file) || file)}`);
+};
+const cmdClear = () => {
+  if (process.stdout.isTTY) out('\x1b[2J\x1b[H');
+  else out('\n');
+};
 const cmdTabs = (arg, say) => {
   state.tabs.forEach((s, i) => {
     const mark = i === state.activeTab ? purple('●') : dim('○');
@@ -194,6 +222,9 @@ const cmdExit = (arg, say) => { saveSession(); out('\x1b[?25h\n'); process.exit(
 const COMMANDS = {
   help: cmdHelp,
   out: cmdOut,
+  status: cmdStatus,
+  export: cmdExport,
+  clear: cmdClear,
   tabs: cmdTabs,
   tab: cmdTab,
   provider: cmdProvider,
@@ -205,7 +236,6 @@ const COMMANDS = {
   compact: cmdCompact,
   undo: cmdUndo,
   new: cmdNew,
-  clear: cmdNew,
   resume: cmdResume,
   exit: cmdExit,
   quit: cmdExit,
@@ -213,12 +243,13 @@ const COMMANDS = {
 
 async function main() {
   const rawArgs = process.argv.slice(2);
-  if (rawArgs[0] === '-h' || rawArgs[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode [--model ID]                 interactive\n       ishcode [--yes] [--model ID] "prompt" one-shot\n\n--yes         allow bash/write/edit tools in one-shot mode (default: denied)\n--model ID    use a model for this run (default: ${cfg.model})\n--version     print version\n\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
+  if (rawArgs[0] === '-h' || rawArgs[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode [--model ID] [--no-color]                 interactive\n       ishcode [--yes] [--model ID] [--no-color] "prompt" one-shot\n\n--yes         allow bash/write/edit tools in one-shot mode (default: denied)\n--model ID    use a model for this run (default: ${cfg.model})\n--no-color    disable ANSI colors (also supported via NO_COLOR)\n--version     print version\n\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
   if (rawArgs[0] === '--version' || rawArgs[0] === '-v') { out(`ishcode ${VERSION}\n`); return; }
   let oneShotYes = false, promptArgs = [], parsingOptions = true;
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
     if (parsingOptions && a === '--yes') { oneShotYes = true; continue; }
+    if (parsingOptions && a === '--no-color') { process.env.NO_COLOR = '1'; continue; }
     if (parsingOptions && a === '--model') {
       if (!rawArgs[i + 1]) { out('missing value for --model\n'); process.exitCode = 2; return; }
       cfg.model = rawArgs[++i]; continue;
@@ -272,6 +303,16 @@ async function main() {
     }
     let send = line;
     if (line === '/init') send = INIT;
+    else if (line === '/retry') {
+      const last = state.session.messages[state.session.messages.length - 1];
+      if (!last || last.role !== 'user') { out(` ${dim('nothing unanswered to retry')}\n`); showPrompt(); return; }
+      if (!activeKey()) { out(` ${red('no API key')} ${dim('use /key <key>')}\n`); showPrompt(); return; }
+      panel('retry last unanswered request');
+      busy = true; ac = new AbortController();
+      try { await runTurn(ac.signal); }
+      catch (e) { spinStop(); out(e.message === 'aborted' ? `\n ${dim('interrupted')}\n` : `\n ${red('x ' + safeTerminal(e.message))}\n`); }
+      busy = false; saveSession(); showPrompt(); return;
+    }
     else if (line[0] === '/') { await command(line); showPrompt(); return; }
     else if (line[0] === '!') {
       panel(line); busy = true; ac = new AbortController();

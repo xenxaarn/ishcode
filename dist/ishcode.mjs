@@ -9,7 +9,7 @@ import readline from "node:readline";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-var VERSION = "0.5.0";
+var VERSION = "0.10.0";
 var HOME = os.homedir();
 var CFG_DIR = path.join(HOME, ".config", "ishcode");
 var CFG_FILE = path.join(CFG_DIR, "config.json");
@@ -32,6 +32,10 @@ try {
 } catch {
 }
 var cfg = { ...DEFAULTS, ...fileCfg };
+try {
+  if (fs.existsSync(CFG_FILE)) fs.chmodSync(CFG_FILE, 384);
+} catch {
+}
 if (process.env.OPENROUTER_API_KEY) cfg.apiKey = process.env.OPENROUTER_API_KEY;
 if (process.env.ANTHROPIC_API_KEY) cfg.anthropicKey = process.env.ANTHROPIC_API_KEY;
 if (process.env.ISHCODE_BASE) cfg.baseURL = process.env.ISHCODE_BASE;
@@ -47,7 +51,11 @@ function activeKey() {
 function persist(k, v) {
   cfg[k] = v;
   fileCfg[k] = v;
-  fs.mkdirSync(CFG_DIR, { recursive: true });
+  fs.mkdirSync(CFG_DIR, { recursive: true, mode: 448 });
+  try {
+    fs.chmodSync(CFG_DIR, 448);
+  } catch {
+  }
   const tmp = `${CFG_FILE}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 384 });
@@ -70,14 +78,15 @@ var shortModel = () => (cfg.model || "").split("/").pop();
 // src/term.mjs
 var out = (s) => process.stdout.write(s);
 var cols = () => process.stdout.columns || 80;
-var col = (n) => (s) => `\x1B[38;5;${n}m${s}\x1B[0m`;
+var colorsEnabled = () => !(process.env.NO_COLOR && String(process.env.NO_COLOR).length > 0);
+var col = (n) => (s) => colorsEnabled() ? `\x1B[38;5;${n}m${s}\x1B[0m` : String(s);
 var purple = col(105);
 var green = col(114);
 var amber = col(214);
 var dim = col(244);
 var red = col(203);
 var cyan = col(80);
-var bold = (s) => `\x1B[1m${s}\x1B[22m`;
+var bold = (s) => colorsEnabled() ? `\x1B[1m${s}\x1B[22m` : String(s);
 var BG = "\x1B[48;5;235m";
 var RST = "\x1B[0m";
 var fmtK = (n) => n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : String(n);
@@ -94,7 +103,8 @@ function panel(text) {
       s = s.slice(inner);
     } while (s.length);
   }
-  const row = (t) => out(`\x1B[38;5;105m\u2503${BG} ${t.padEnd(inner)}${RST}
+  const row = (t) => out(colorsEnabled() ? `\x1B[38;5;105m\u2503${BG} ${t.padEnd(inner)}${RST}
+` : `\u2503 ${t.padEnd(inner)}
 `);
   out("\n");
   row("");
@@ -437,23 +447,35 @@ import path2 from "node:path";
 function newSession() {
   return { id: Date.now().toString(36), cwd: process.cwd(), title: "", messages: [] };
 }
+function atomicPrivateWrite(dest, content) {
+  fs2.mkdirSync(path2.dirname(dest), { recursive: true, mode: 448 });
+  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs2.writeFileSync(tmp, content, { mode: 384 });
+    fs2.chmodSync(tmp, 384);
+    fs2.renameSync(tmp, dest);
+    try {
+      fs2.chmodSync(dest, 384);
+    } catch {
+    }
+  } catch (e) {
+    try {
+      fs2.unlinkSync(tmp);
+    } catch {
+    }
+    throw e;
+  }
+}
 function saveSession() {
   const s = state.session;
   if (!s || !s.messages.length) return;
   try {
-    fs2.mkdirSync(SESS_DIR, { recursive: true });
-    const dest = path2.join(SESS_DIR, s.id + ".json");
-    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+    fs2.mkdirSync(SESS_DIR, { recursive: true, mode: 448 });
     try {
-      fs2.writeFileSync(tmp, JSON.stringify(s));
-      fs2.renameSync(tmp, dest);
-    } catch (e) {
-      try {
-        fs2.unlinkSync(tmp);
-      } catch {
-      }
-      throw e;
+      fs2.chmodSync(SESS_DIR, 448);
+    } catch {
     }
+    atomicPrivateWrite(path2.join(SESS_DIR, s.id + ".json"), JSON.stringify(s));
   } catch {
   }
 }
@@ -475,6 +497,41 @@ function listSessions() {
   } catch {
     return [];
   }
+}
+function messageText(value) {
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+function renderSession(session, format = "md") {
+  if (!session || !Array.isArray(session.messages)) throw new Error("invalid session");
+  if (format === "json") {
+    return JSON.stringify({ exportVersion: 1, exportedAt: (/* @__PURE__ */ new Date()).toISOString(), session }, null, 2) + "\n";
+  }
+  if (format !== "md") throw new Error("format must be md or json");
+  const title = session.title || "ishcode session";
+  const rows = [`# ${title}`, "", `- Working directory: ${session.cwd || ""}`, `- Session ID: ${session.id || ""}`, ""];
+  for (const m of session.messages) {
+    if (!m || !m.role) continue;
+    const role = m.role === "tool" ? `Tool result${m.tool_call_id ? ` \xB7 ${m.tool_call_id}` : ""}` : m.role[0].toUpperCase() + m.role.slice(1);
+    rows.push(`## ${role}`, "", messageText(m.content));
+    for (const call of m.tool_calls || []) {
+      const fn2 = call.function || {};
+      rows.push("", `### Tool call: ${fn2.name || "unknown"}`, "", "```json", fn2.arguments || "{}", "```");
+    }
+    rows.push("");
+  }
+  return rows.join("\n").trimEnd() + "\n";
+}
+function exportSession(session, format = "md", destination) {
+  if (!["md", "json"].includes(format)) throw new Error("format must be md or json");
+  const dest = path2.resolve(process.cwd(), String(destination || `ishcode-session.${format}`).replace(/^~(?=$|\/)/, HOME));
+  atomicPrivateWrite(dest, renderSession(session, format));
+  return dest;
 }
 
 // src/agent.mjs
@@ -1061,6 +1118,10 @@ function showPrompt() {
 var HELP = [
   ["/menu", "command palette (pick by number)"],
   ["/out [n|last]", "expand recent tool output"],
+  ["/status", "show active model, context, session, and permission status"],
+  ["/export [md|json] [path]", "export the active conversation"],
+  ["/retry", "retry the last unanswered request"],
+  ["/clear", "clear the terminal screen without resetting chat"],
   ["/tabs", "list open session tabs"],
   ["/tab <new|next|prev|n|close>", "manage session tabs"],
   ["/provider <auto|openai|anthropic>", "switch API provider"],
@@ -1079,6 +1140,10 @@ var HELP = [
   ["/exit", "quit"]
 ];
 var PALETTE = [
+  ["/status", "show current run and session status"],
+  ["/export md", "export conversation as Markdown"],
+  ["/retry", "retry unanswered request"],
+  ["/clear", "clear terminal screen"],
   ["/out", "expand last tool output"],
   ["/tabs", "list session tabs"],
   ["/tab new", "open new session tab"],
@@ -1160,6 +1225,28 @@ var cmdHelp = (arg, say) => {
 };
 var cmdOut = (arg, say) => {
   printToolOutput(arg);
+};
+var cmdStatus = (arg, say) => {
+  const context = state.lastCtx ? `${fmtK(state.lastCtx)} tokens${state.ctxMax ? ` / ${fmtK(state.ctxMax)} (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : ""}` : "not measured yet";
+  say(`${bold("ishcode")} ${VERSION} ${dim("\xB7 " + safeTerminal(process.cwd()))}`);
+  say(`model: ${green(safeTerminal(cfg.model))} ${dim("\xB7 provider: " + (isAnthropic() ? "Anthropic" : "OpenAI-compatible"))}`);
+  say(`permission: ${amber(cfg.permission)} ${dim("\xB7 API key: " + (activeKey() ? "configured" : "missing"))}`);
+  say(`context: ${context} ${dim("\xB7 messages: " + state.session.messages.length)}`);
+  say(`session: ${safeTerminal(state.session.title || "(untitled)")} ${dim("\xB7 " + state.session.id)}`);
+};
+var cmdExport = (arg, say) => {
+  let format = "md", destination = arg.trim();
+  const match = destination.match(/^(md|json)(?:\s+|$)/i);
+  if (match) {
+    format = match[1].toLowerCase();
+    destination = destination.slice(match[0].length).trim();
+  } else if (/\.json$/i.test(destination)) format = "json";
+  const file = exportSession(state.session, format, destination || void 0);
+  say(`exported ${format} to ${safeTerminal(path4.relative(process.cwd(), file) || file)}`);
+};
+var cmdClear = () => {
+  if (process.stdout.isTTY) out("\x1B[2J\x1B[H");
+  else out("\n");
 };
 var cmdTabs = (arg, say) => {
   state.tabs.forEach((s, i) => {
@@ -1293,6 +1380,9 @@ var cmdExit = (arg, say) => {
 var COMMANDS = {
   help: cmdHelp,
   out: cmdOut,
+  status: cmdStatus,
+  export: cmdExport,
+  clear: cmdClear,
   tabs: cmdTabs,
   tab: cmdTab,
   provider: cmdProvider,
@@ -1304,7 +1394,6 @@ var COMMANDS = {
   compact: cmdCompact,
   undo: cmdUndo,
   new: cmdNew,
-  clear: cmdNew,
   resume: cmdResume,
   exit: cmdExit,
   quit: cmdExit
@@ -1313,11 +1402,12 @@ async function main() {
   const rawArgs = process.argv.slice(2);
   if (rawArgs[0] === "-h" || rawArgs[0] === "--help") {
     out(`ishcode ${VERSION}
-usage: ishcode [--model ID]                 interactive
-       ishcode [--yes] [--model ID] "prompt" one-shot
+usage: ishcode [--model ID] [--no-color]                 interactive
+       ishcode [--yes] [--model ID] [--no-color] "prompt" one-shot
 
 --yes         allow bash/write/edit tools in one-shot mode (default: denied)
 --model ID    use a model for this run (default: ${cfg.model})
+--no-color    disable ANSI colors (also supported via NO_COLOR)
 --version     print version
 
 env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
@@ -1334,6 +1424,10 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     const a = rawArgs[i];
     if (parsingOptions && a === "--yes") {
       oneShotYes = true;
+      continue;
+    }
+    if (parsingOptions && a === "--no-color") {
+      process.env.NO_COLOR = "1";
       continue;
     }
     if (parsingOptions && a === "--model") {
@@ -1469,7 +1563,38 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     }
     let send = line;
     if (line === "/init") send = INIT;
-    else if (line[0] === "/") {
+    else if (line === "/retry") {
+      const last = state.session.messages[state.session.messages.length - 1];
+      if (!last || last.role !== "user") {
+        out(` ${dim("nothing unanswered to retry")}
+`);
+        showPrompt();
+        return;
+      }
+      if (!activeKey()) {
+        out(` ${red("no API key")} ${dim("use /key <key>")}
+`);
+        showPrompt();
+        return;
+      }
+      panel("retry last unanswered request");
+      busy = true;
+      ac = new AbortController();
+      try {
+        await runTurn(ac.signal);
+      } catch (e) {
+        spinStop();
+        out(e.message === "aborted" ? `
+ ${dim("interrupted")}
+` : `
+ ${red("x " + safeTerminal(e.message))}
+`);
+      }
+      busy = false;
+      saveSession();
+      showPrompt();
+      return;
+    } else if (line[0] === "/") {
       await command(line);
       showPrompt();
       return;

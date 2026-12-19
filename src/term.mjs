@@ -1,8 +1,9 @@
 export const out = s => process.stdout.write(s);
 export const cols = () => process.stdout.columns || 80;
-const col = n => s => `\x1b[38;5;${n}m${s}\x1b[0m`;
+const colorsEnabled = () => !(process.env.NO_COLOR && String(process.env.NO_COLOR).length > 0);
+const col = n => s => colorsEnabled() ? `\x1b[38;5;${n}m${s}\x1b[0m` : String(s);
 export const purple = col(105), green = col(114), amber = col(214), dim = col(244), red = col(203), cyan = col(80);
-export const bold = s => `\x1b[1m${s}\x1b[22m`;
+export const bold = s => colorsEnabled() ? `\x1b[1m${s}\x1b[22m` : String(s);
 export const BG = '\x1b[48;5;235m', RST = '\x1b[0m';
 export const fmtK = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n));
 
@@ -16,7 +17,7 @@ export function panel(text) {
   const inner = Math.max(10, cols() - 3);
   const rows = [];
   for (const raw of safeTerminal(text).split('\n')) { let s = raw; do { rows.push(s.slice(0, inner)); s = s.slice(inner); } while (s.length); }
-  const row = t => out(`\x1b[38;5;105m┃${BG} ${t.padEnd(inner)}${RST}\n`);
+  const row = t => out(colorsEnabled() ? `\x1b[38;5;105m┃${BG} ${t.padEnd(inner)}${RST}\n` : `┃ ${t.padEnd(inner)}\n`);
   out('\n'); row(''); rows.forEach(row); row('');
 }
 

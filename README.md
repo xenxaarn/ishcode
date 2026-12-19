@@ -43,6 +43,7 @@ One-shot mode: `node ishcode.mjs "explain what this repo does"`. One-shot runs k
 ```sh
 node ishcode.mjs --yes "add a health check to the server"
 node ishcode.mjs --model deepseek/deepseek-v4.1-flash-1214:free "review this project"
+node ishcode.mjs --no-color "explain this project"
 node ishcode.mjs --help
 ```
 
@@ -53,6 +54,10 @@ Type a message. Use `@path/to/file` to attach a file's contents. Paste multi-lin
 | Command | What it does |
 |---|---|
 | `/model <id>` | Set the model (e.g. `deepseek/deepseek-v4.1-flash-1214:free`) |
+| `/status` | Show model, provider, permission, context, and session status |
+| `/export [md|json] [path]` | Export the active conversation (default: Markdown) |
+| `/retry` | Retry the last unanswered request after a network/API error |
+| `/clear` | Clear the terminal screen without clearing chat history |
 | `/models [filter\|free]` | List OpenRouter models with context sizes |
 | `/key <key>` | Save your API key |
 | `/effort low\|medium\|high\|off` | Reasoning effort for models that support it |
@@ -88,11 +93,11 @@ If `AGENTS.md` (or `CLAUDE.md`) exists in the working directory, it is added to 
 }
 ```
 
-Environment overrides: `OPENROUTER_API_KEY`, `ISHCODE_BASE` (any OpenAI-compatible base URL). Sessions are stored in `~/.local/share/ishcode/sessions/`.
+Environment overrides: `OPENROUTER_API_KEY`, `ISHCODE_BASE` (any OpenAI-compatible base URL), and `NO_COLOR`. Sessions are stored in `~/.local/share/ishcode/sessions/` with private file permissions. Use `--no-color` to disable colors for one run.
 
 ## Security
 
-**By default, `ishcode` asks for confirmation before running `bash`, `write`, or `edit`** (`permission: ask`). One-shot mode denies those tools by default; explicitly pass `--yes` to allow them for that run. Use `/perm` in interactive mode to switch to `auto`, and don't point it at directories you can't afford to lose. Text editing tools refuse binary files and symbolic-link targets, write files atomically, and keep a bounded `/undo` history. Your API key is stored in plain text in the config file.
+**By default, `ishcode` asks for confirmation before running `bash`, `write`, or `edit`** (`permission: ask`). One-shot mode denies those tools by default; explicitly pass `--yes` to allow them for that run. Use `/perm` in interactive mode to switch to `auto`, and don't point it at directories you can't afford to lose. Text editing tools refuse binary files and symbolic-link targets, write files atomically, and keep a bounded `/undo` history. Your API key is stored in plain text, but the config and session files are written with owner-only permissions (0600; directories 0700).
 
 ## Development
 
@@ -126,6 +131,7 @@ The runtime has no dependencies; esbuild is only used to bundle.
 
 ## Changelog
 
+- **0.10.0**: lightweight v0.6–v0.10 batch — `/status`, safe `/retry`, Markdown/JSON session export, screen-only `/clear`, `--no-color`/`NO_COLOR`, owner-only config/session permissions, and export/session tests.
 - **0.5.0**: one-shot `--yes`/`--model`/`--version` options; safer atomic text writes, binary/symlink guards, terminal control-character filtering, bounded reads, and automated core tests; default model updated to DeepSeek V4.1 Flash 1214 (free).
 - **0.3.0**: inline diffs, `/undo`, `@file` mentions, `/init`, persistent input history, multi-line paste.
 - **0.2.0**: modular source + bundle, context meter, auto-compaction, `/models`, `!cmd`, `webfetch`.
