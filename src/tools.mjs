@@ -13,7 +13,8 @@ const undoStack = [];
 function snap(f) {
   const ex = fs.existsSync(f);
   if (ex) {
-    try { if (fs.statSync(f).size > 1e6) return; } catch { return; }
+    // Too big to snapshot: leave a marker so /undo never reverts an older, unrelated file.
+    if (fs.statSync(f).size > 1e6) { undoStack.push({ f, skipped: true }); return; }
   }
   undoStack.push({ f, existed: ex, content: ex ? fs.readFileSync(f, 'utf8') : null, mode: ex ? fs.statSync(f).mode & 0o777 : null });
   if (undoStack.length > 50) undoStack.shift();
@@ -31,6 +32,7 @@ function writeAtomic(f, content, mode) {
 }
 export function undo() {
   const s = undoStack.pop(); if (!s) return null;
+  if (s.skipped) throw new Error(`cannot undo ${path.relative(process.cwd(), s.f) || s.f}: it was over 1 MB, no snapshot kept`);
   if (s.existed) writeAtomic(s.f, s.content, s.mode);
   else { try { fs.unlinkSync(s.f); } catch {} }
   return path.relative(process.cwd(), s.f) || s.f;
@@ -84,8 +86,9 @@ export function run(cmd, args, signal, timeout = 120) {
     if (signal && signal.aborted) { res({ ok: false, code: 130, text: '[aborted]' }); return; }
     let done = false;
     const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
-    let buf = '';
+    let buf = '', timedOut = false, grace = null;
     const add = d => { buf += d; if (buf.length > 2e6) buf = buf.slice(-1e6); };
+    p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
     p.stdout.on('data', add); p.stderr.on('data', add);
     const kill = () => {
       try { if (process.platform !== 'win32' && p.pid) process.kill(-p.pid, 'SIGKILL'); else p.kill('SIGKILL'); }
@@ -94,14 +97,20 @@ export function run(cmd, args, signal, timeout = 120) {
     const finish = r => {
       if (done) return;
       done = true;
-      clearTimeout(t);
+      clearTimeout(t); clearTimeout(grace);
       if (signal) signal.removeEventListener('abort', kill);
       res(r);
     };
-    const t = setTimeout(() => { kill(); buf += '\n[timeout]'; }, timeout * 1000);
+    const result = code => ({ ok: code === 0 && !timedOut, code, text: cap(buf) + (timedOut ? '\n[timeout]' : '') });
+    const secs = Math.min(3600, Math.max(1, Number(timeout) || 120));
+    const t = setTimeout(() => { timedOut = true; kill(); }, secs * 1000);
     if (signal) signal.addEventListener('abort', kill, { once: true });
     p.on('error', e => finish({ ok: false, text: 'Error: ' + e.message }));
-    p.on('close', code => finish({ ok: code === 0, code, text: cap(buf) }));
+    p.on('close', code => finish(result(code)));
+    // `server &` keeps the pipes open after the shell exits; don't wait for it.
+    p.on('exit', code => {
+      grace = setTimeout(() => { p.stdout.destroy(); p.stderr.destroy(); finish(result(code)); }, 500);
+    });
   });
 }
 
@@ -215,6 +224,7 @@ export async function execTool(name, a, signal) {
       }
       case 'write': {
         if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
+        if (typeof a.content !== 'string') return { ok: false, text: 'Error: content must be a string' };
         const f = P(a.path); const had = fs.existsSync(f);
         if (had && fs.lstatSync(f).isSymbolicLink()) return { ok: false, text: 'Error: refusing to overwrite a symbolic link' };
         if (had && fs.statSync(f).size > 2e6) return { ok: false, text: 'Error: refusing to replace files over 2 MB; use shell tools instead' };
@@ -226,6 +236,8 @@ export async function execTool(name, a, signal) {
       }
       case 'edit': {
         if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
+        // Without this, a missing new_string makes join() insert "," into the file.
+        if (typeof a.old_string !== 'string' || typeof a.new_string !== 'string') return { ok: false, text: 'Error: old_string and new_string must be strings' };
         const f = P(a.path);
         if (fs.lstatSync(f).isSymbolicLink()) return { ok: false, text: 'Error: refusing to edit a symbolic link' };
         if (fs.statSync(f).size > 2e6) return { ok: false, text: 'Error: file exceeds 2 MB; use shell tools instead' };

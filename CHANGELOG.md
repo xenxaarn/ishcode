@@ -2,6 +2,7 @@
 
 Notable changes are listed here. Versions are in descending order.
 
+- **0.15.1**: fixes — interrupted turns no longer break the session; permission rules now cover multi-line/chained commands and path aliases; one-shot without `--yes` ignores a saved auto mode; `edit` without `new_string` no longer corrupts files; `/undo` no longer reverts the wrong file after a large edit; background commands no longer hang `bash`; transient network errors are retried.
 - **0.15.0**: Plan and Explore roles with read-only tool catalogs; Build can delegate focused investigations to a fresh-context, read-only subagent.
 - **0.14.0**: optional local stdio MCP client with tool discovery/calls, safe child-process environment filtering, and explicit permission checks.
 - **0.13.0**: Git worktree create/list/open/remove commands and session tabs bound to their working directories.

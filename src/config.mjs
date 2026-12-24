@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-export const VERSION = '0.15.0';
+export const VERSION = '0.15.1';
 export const HOME = os.homedir();
 export const CFG_DIR = path.join(HOME, '.config', 'ishcode');
 export const CFG_FILE = path.join(CFG_DIR, 'config.json');

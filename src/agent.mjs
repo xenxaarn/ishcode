@@ -5,6 +5,7 @@ import { chatStream } from './api.mjs';
 import { execTool, toolLabel, toolsForAgent } from './tools.mjs';
 import { toolPermission } from './permissions.mjs';
 import { callMcpTool, getMcpTools, isMcpTool } from './mcp.mjs';
+import { repairHistory, parseToolArgs } from './session.mjs';
 
 export const ask = (q, signal) => new Promise((resolve, reject) => {
   if (signal && signal.aborted) { reject(new Error('aborted')); return; }
@@ -42,7 +43,7 @@ function system() {
 }
 
 function buildMessages() {
-  const m = state.session.messages; const n = m.length;
+  const m = repairHistory(state.session.messages); const n = m.length;
   return m.map((x, i) => (x.role === 'tool' && i < n - 8 && typeof x.content === 'string' && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + '\n...[old output trimmed]' } : x));
 }
 
@@ -130,7 +131,9 @@ export async function runTurn(signal) {
         break;
       } catch (e) {
         spinStop();
-        if (attempt < 2 && !shown && /^HTTP (429|5)/.test(e.message)) { await abortableSleep(2000 * (attempt + 1), signal); continue; }
+        // Flaky mobile networks: retry as long as nothing has been printed yet.
+        const transient = /^HTTP (429|5)|^timeout$|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|stream closed prematurely/.test(e.message);
+        if (attempt < 2 && !shown && transient) { calls.length = 0; usage = null; await abortableSleep(2000 * (attempt + 1), signal); continue; }
         throw e;
       }
     }
@@ -151,12 +154,11 @@ export async function runTurn(signal) {
     for (let i = 0; i < real.length; i++) {
       const c = real[i], id = ids[i];
       if (signal && signal.aborted) { msgs.push({ role: 'tool', tool_call_id: id, content: 'aborted by user' }); continue; }
-      let a = {}, parseErr = null;
-      try { a = JSON.parse(c.args || '{}'); } catch (e) { parseErr = e; }
+      const parsed = parseToolArgs(c.args), a = parsed || {};
       const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
       out(` ${dim('▸')} ${amber(safeTerminal(c.name))} ${dim(label)}\n`);
       let r;
-      if (parseErr) r = { ok: false, text: 'Error: invalid JSON arguments: ' + parseErr.message };
+      if (!parsed) r = { ok: false, text: 'Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)' };
       else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
       else {
         const decision = toolPermission(c.name, a);

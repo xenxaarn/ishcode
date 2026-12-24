@@ -87,7 +87,7 @@ If `AGENTS.md` (or `CLAUDE.md`) exists in the working directory, it is added to 
 
 - **Build** is the default and can use the full tool set. It can delegate focused read-only research to **Plan** or **Explore** in a fresh context.
 - **Plan** and **Explore** can read/search files and fetch web pages, but their tool lists contain no shell or file-writing tools. Switch with `/agent plan` or use `--agent explore` for a one-shot request.
-- `/policy add <action> <allow|ask|deny> <resource>` appends an ordered rule; the last matching rule wins. Examples: `/policy add shell allow git status*` and `/policy add edit deny .env*`. `/perm` changes the default for mutating tools; explicit policy denies still apply.
+- `/policy add <action> <allow|ask|deny> <resource>` appends an ordered rule; the last matching rule wins. Examples: `/policy add shell allow git status*` and `/policy add edit deny .env*`. `/perm` changes the default for mutating tools; explicit policy denies still apply. Each command in a chain (`;`, `&&`, `|`, newlines) is checked on its own, and allow rules do not cover redirects or `$(...)`. Rules are a guard rail, not a sandbox.
 
 ### MCP (local stdio)
 

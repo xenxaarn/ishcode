@@ -2,14 +2,14 @@
 
 // src/main.mjs
 import fs7 from "node:fs";
-import path5 from "node:path";
+import path6 from "node:path";
 import readline from "node:readline";
 
 // src/config.mjs
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-var VERSION = "0.15.0";
+var VERSION = "0.15.1";
 var HOME = os.homedir();
 var CFG_DIR = path.join(HOME, ".config", "ishcode");
 var CFG_FILE = path.join(CFG_DIR, "config.json");
@@ -453,6 +453,30 @@ import path2 from "node:path";
 function newSession() {
   return { id: Date.now().toString(36), cwd: process.cwd(), title: "", agent: "build", messages: [] };
 }
+function repairHistory(messages) {
+  const out2 = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === "tool") continue;
+    if (!m.tool_calls) {
+      out2.push(m);
+      continue;
+    }
+    const results = /* @__PURE__ */ new Map();
+    for (let j = i + 1; j < messages.length && messages[j].role === "tool"; j++) results.set(messages[j].tool_call_id, messages[j]);
+    out2.push({ ...m, tool_calls: m.tool_calls.map((c) => parseToolArgs(c.function.arguments) ? c : { ...c, function: { ...c.function, arguments: "{}" } }) });
+    for (const c of m.tool_calls) out2.push(results.get(c.id) || { role: "tool", tool_call_id: c.id, content: "interrupted: no result" });
+  }
+  return out2;
+}
+function parseToolArgs(raw) {
+  try {
+    const a = JSON.parse(raw || "{}");
+    return a && typeof a === "object" && !Array.isArray(a) ? a : null;
+  } catch {
+    return null;
+  }
+}
 function atomicPrivateWrite(dest, content) {
   fs2.mkdirSync(path2.dirname(dest), { recursive: true, mode: 448 });
   const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
@@ -556,9 +580,8 @@ var undoStack = [];
 function snap(f) {
   const ex = fs3.existsSync(f);
   if (ex) {
-    try {
-      if (fs3.statSync(f).size > 1e6) return;
-    } catch {
+    if (fs3.statSync(f).size > 1e6) {
+      undoStack.push({ f, skipped: true });
       return;
     }
   }
@@ -582,6 +605,7 @@ function writeAtomic(f, content, mode) {
 function undo() {
   const s = undoStack.pop();
   if (!s) return null;
+  if (s.skipped) throw new Error(`cannot undo ${path3.relative(process.cwd(), s.f) || s.f}: it was over 1 MB, no snapshot kept`);
   if (s.existed) writeAtomic(s.f, s.content, s.mode);
   else {
     try {
@@ -655,11 +679,13 @@ function run(cmd, args, signal, timeout = 120) {
     }
     let done = false;
     const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
-    let buf = "";
+    let buf = "", timedOut = false, grace = null;
     const add = (d) => {
       buf += d;
       if (buf.length > 2e6) buf = buf.slice(-1e6);
     };
+    p.stdout.setEncoding("utf8");
+    p.stderr.setEncoding("utf8");
     p.stdout.on("data", add);
     p.stderr.on("data", add);
     const kill = () => {
@@ -677,16 +703,26 @@ function run(cmd, args, signal, timeout = 120) {
       if (done) return;
       done = true;
       clearTimeout(t);
+      clearTimeout(grace);
       if (signal) signal.removeEventListener("abort", kill);
       res(r);
     };
+    const result = (code) => ({ ok: code === 0 && !timedOut, code, text: cap(buf) + (timedOut ? "\n[timeout]" : "") });
+    const secs = Math.min(3600, Math.max(1, Number(timeout) || 120));
     const t = setTimeout(() => {
+      timedOut = true;
       kill();
-      buf += "\n[timeout]";
-    }, timeout * 1e3);
+    }, secs * 1e3);
     if (signal) signal.addEventListener("abort", kill, { once: true });
     p.on("error", (e) => finish({ ok: false, text: "Error: " + e.message }));
-    p.on("close", (code) => finish({ ok: code === 0, code, text: cap(buf) }));
+    p.on("close", (code) => finish(result(code)));
+    p.on("exit", (code) => {
+      grace = setTimeout(() => {
+        p.stdout.destroy();
+        p.stderr.destroy();
+        finish(result(code));
+      }, 500);
+    });
   });
 }
 function globRe(g) {
@@ -834,6 +870,7 @@ async function execTool(name, a, signal) {
       }
       case "write": {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
+        if (typeof a.content !== "string") return { ok: false, text: "Error: content must be a string" };
         const f = P(a.path);
         const had = fs3.existsSync(f);
         if (had && fs3.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to overwrite a symbolic link" };
@@ -848,6 +885,7 @@ async function execTool(name, a, signal) {
       }
       case "edit": {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
+        if (typeof a.old_string !== "string" || typeof a.new_string !== "string") return { ok: false, text: "Error: old_string and new_string must be strings" };
         const f = P(a.path);
         if (fs3.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to edit a symbolic link" };
         if (fs3.statSync(f).size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use shell tools instead" };
@@ -886,6 +924,7 @@ async function execTool(name, a, signal) {
 var toolLabel = (n, a) => ({ bash: a.command, read: a.path, write: a.path, edit: a.path, glob: a.pattern, grep: a.pattern + (a.path ? " " + a.path : ""), webfetch: a.url })[n] || "";
 
 // src/permissions.mjs
+import path4 from "node:path";
 var DEFAULTS2 = {
   bash: { action: "shell", resource: (a) => a.command || "" },
   write: { action: "edit", resource: (a) => a.path || "" },
@@ -904,28 +943,59 @@ function wildcard(pattern, value) {
     else source += "\\^$+?.()|[]{}".includes(ch) ? "\\" + ch : ch;
   }
   try {
-    return new RegExp("^" + source + "$").test(String(value));
+    return new RegExp("^" + source + "$", "s").test(String(value));
   } catch {
     return false;
   }
 }
-function permissionFor(action, resource = "", fallback = "ask") {
+function matchRules(action, values, allowValues = values) {
   const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
   let decision = null;
   for (const rule of rules) {
     if (!rule || typeof rule !== "object") continue;
     if (typeof rule.action !== "string" || !wildcard(rule.action, action)) continue;
-    if (typeof rule.resource !== "string" || !wildcard(rule.resource, resource)) continue;
-    if (["allow", "ask", "deny"].includes(rule.effect)) decision = rule.effect;
+    if (typeof rule.resource !== "string" || !["allow", "ask", "deny"].includes(rule.effect)) continue;
+    const candidates = rule.effect === "allow" ? allowValues : values;
+    if (candidates.some((v) => wildcard(rule.resource, v))) decision = rule.effect;
   }
-  return decision || fallback;
+  return decision;
+}
+function permissionFor(action, resource = "", fallback = "ask") {
+  return matchRules(action, [resource]) || fallback;
+}
+var RANK = { allow: 0, ask: 1, deny: 2 };
+function shellPermission(command2, fallback) {
+  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
+  const exact = rules.some((r) => r && r.effect === "allow" && r.resource === command2);
+  const whole = matchRules("shell", [command2]);
+  if (whole === "deny") return "deny";
+  const plain = command2.replace(/\d*>&\d+/g, "").replace(/\d*>\s*\/dev\/null/g, "");
+  const parts = plain.split(/\n|;|&&|\|\||\||&/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2 && !/[`>]|\$\(|<\(/.test(plain)) return whole || fallback;
+  if (exact && whole === "allow") return "allow";
+  let worst = "allow";
+  for (const part of parts) {
+    const d = matchRules("shell", [part]) || fallback;
+    if (RANK[d] > RANK[worst]) worst = d;
+  }
+  if (/[`>]|\$\(|<\(/.test(plain) && RANK[fallback] > RANK[worst]) worst = fallback;
+  return worst;
+}
+function pathPermission(action, raw, fallback) {
+  if (!raw) return permissionFor(action, raw, fallback);
+  const abs = path4.resolve(process.cwd(), raw.replace(/^~(?=$|\/)/, HOME));
+  const real = [path4.relative(process.cwd(), abs) || ".", abs];
+  return matchRules(action, [raw, ...real], real) || fallback;
 }
 function toolPermission(name, args = {}) {
   const spec = DEFAULTS2[name];
   if (spec) {
     const sensitive = ["bash", "write", "edit", "subagent"].includes(name);
     const fallback = sensitive ? cfg.permission === "auto" ? "allow" : "ask" : "allow";
-    return permissionFor(spec.action, spec.resource(args), fallback);
+    const resource = String(spec.resource(args));
+    if (name === "bash") return shellPermission(resource, fallback);
+    if (["read", "write", "edit"].includes(name)) return pathPermission(spec.action, resource, fallback);
+    return permissionFor(spec.action, resource, fallback);
   }
   if (name.startsWith("mcp_")) {
     return permissionFor(name, "*", cfg.permission === "auto" ? "allow" : "ask");
@@ -1282,7 +1352,7 @@ function system() {
   return s;
 }
 function buildMessages() {
-  const m = state.session.messages;
+  const m = repairHistory(state.session.messages);
   const n = m.length;
   return m.map((x, i) => x.role === "tool" && i < n - 8 && typeof x.content === "string" && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + "\n...[old output trimmed]" } : x);
 }
@@ -1401,7 +1471,10 @@ async function runTurn(signal) {
         break;
       } catch (e) {
         spinStop();
-        if (attempt < 2 && !shown && /^HTTP (429|5)/.test(e.message)) {
+        const transient = /^HTTP (429|5)|^timeout$|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|stream closed prematurely/.test(e.message);
+        if (attempt < 2 && !shown && transient) {
+          calls.length = 0;
+          usage = null;
           await abortableSleep(2e3 * (attempt + 1), signal);
           continue;
         }
@@ -1430,17 +1503,12 @@ async function runTurn(signal) {
         msgs.push({ role: "tool", tool_call_id: id, content: "aborted by user" });
         continue;
       }
-      let a = {}, parseErr = null;
-      try {
-        a = JSON.parse(c.args || "{}");
-      } catch (e) {
-        parseErr = e;
-      }
+      const parsed = parseToolArgs(c.args), a = parsed || {};
       const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6));
       out(` ${dim("\u25B8")} ${amber(safeTerminal(c.name))} ${dim(label)}
 `);
       let r;
-      if (parseErr) r = { ok: false, text: "Error: invalid JSON arguments: " + parseErr.message };
+      if (!parsed) r = { ok: false, text: "Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)" };
       else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
       else {
         const decision = toolPermission(c.name, a);
@@ -1493,7 +1561,7 @@ async function runTurn(signal) {
 
 // src/worktree.mjs
 import fs6 from "node:fs";
-import path4 from "node:path";
+import path5 from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 function git(args, cwd = process.cwd()) {
   try {
@@ -1522,8 +1590,8 @@ function listWorktrees(cwd = process.cwd()) {
 function createWorktree(name, cwd = process.cwd()) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/.test(name)) throw new Error("name must be 1\u201340 letters, digits, dots, dashes, or underscores");
   const root = git(["rev-parse", "--show-toplevel"], cwd);
-  const parent = path4.dirname(root);
-  const destination = path4.join(parent, `${path4.basename(root)}-ish-${name}`);
+  const parent = path5.dirname(root);
+  const destination = path5.join(parent, `${path5.basename(root)}-ish-${name}`);
   if (fs6.existsSync(destination)) throw new Error(`destination already exists: ${destination}`);
   const branch = `ishcode/${name}`;
   const exists = spawnSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: root, stdio: "ignore" }).status === 0;
@@ -1534,18 +1602,18 @@ function createWorktree(name, cwd = process.cwd()) {
 function removeWorktree(target, cwd = process.cwd()) {
   const root = git(["rev-parse", "--show-toplevel"], cwd);
   const entries = listWorktrees(root);
-  const mainPath = entries.length ? path4.resolve(entries[0].path) : path4.resolve(root);
-  const requested = path4.resolve(cwd, target);
-  const entry = entries.find((item) => path4.resolve(item.path) === requested);
+  const mainPath = entries.length ? path5.resolve(entries[0].path) : path5.resolve(root);
+  const requested = path5.resolve(cwd, target);
+  const entry = entries.find((item) => path5.resolve(item.path) === requested);
   if (!entry) throw new Error("path is not a registered Git worktree");
-  if (path4.resolve(entry.path) === mainPath) throw new Error("refusing to remove the main checkout");
+  if (path5.resolve(entry.path) === mainPath) throw new Error("refusing to remove the main checkout");
   if (!fs6.existsSync(entry.path)) throw new Error("worktree directory does not exist");
   git(["worktree", "remove", entry.path], root);
   return entry;
 }
 function isWorktree(pathname, cwd = process.cwd()) {
-  const requested = path4.resolve(cwd, pathname);
-  return listWorktrees(cwd).some((item) => path4.resolve(item.path) === requested);
+  const requested = path5.resolve(cwd, pathname);
+  return listWorktrees(cwd).some((item) => path5.resolve(item.path) === requested);
 }
 
 // src/main.mjs
@@ -1790,7 +1858,7 @@ var cmdWorktree = async (arg, say) => {
       say(red("usage: /worktree open <path>"));
       return;
     }
-    const target = path5.resolve(process.cwd(), value);
+    const target = path6.resolve(process.cwd(), value);
     if (!isWorktree(target)) {
       say(red("not a registered Git worktree"));
       return;
@@ -1803,13 +1871,13 @@ var cmdWorktree = async (arg, say) => {
       return;
     }
     const entries = listWorktrees();
-    const targetPath = path5.resolve(process.cwd(), value);
-    const entry = entries.find((item) => path5.resolve(item.path) === targetPath || item.branch === value);
+    const targetPath = path6.resolve(process.cwd(), value);
+    const entry = entries.find((item) => path6.resolve(item.path) === targetPath || item.branch === value);
     if (!entry) {
       say(red("worktree not found"));
       return;
     }
-    if (path5.resolve(process.cwd()) === path5.resolve(entry.path)) {
+    if (path6.resolve(process.cwd()) === path6.resolve(entry.path)) {
       say(red("switch to another worktree before removing the active one"));
       return;
     }
@@ -1830,7 +1898,7 @@ var cmdExport = (arg, say) => {
     destination = destination.slice(match[0].length).trim();
   } else if (/\.json$/i.test(destination)) format = "json";
   const file = exportSession(state.session, format, destination || void 0);
-  say(`exported ${format} to ${safeTerminal(path5.relative(process.cwd(), file) || file)}`);
+  say(`exported ${format} to ${safeTerminal(path6.relative(process.cwd(), file) || file)}`);
 };
 var cmdClear = () => {
   if (process.stdout.isTTY) out("\x1B[2J\x1B[H");
@@ -2059,7 +2127,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     return;
   }
   if (promptArgs.length) {
-    if (oneShotYes) cfg.permission = "auto";
+    cfg.permission = oneShotYes ? "auto" : "ask";
     if (!activeKey()) {
       out("no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n");
       process.exit(1);
@@ -2161,7 +2229,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     }
     if (!/^\/key(\s|$)/.test(line)) {
       try {
-        fs7.mkdirSync(path5.dirname(HIST_FILE), { recursive: true });
+        fs7.mkdirSync(path6.dirname(HIST_FILE), { recursive: true });
         fs7.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
       } catch {
       }

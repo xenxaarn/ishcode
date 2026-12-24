@@ -4,6 +4,30 @@ import { HOME, SESS_DIR, state } from './config.mjs';
 
 export function newSession() { return { id: Date.now().toString(36), cwd: process.cwd(), title: '', agent: 'build', messages: [] }; }
 
+// APIs reject a tool call without a matching result. An interrupted or failed
+// turn leaves exactly that behind, which would break every later request.
+export function repairHistory(messages) {
+  const out = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'tool') continue; // results are re-attached below; strays are dropped
+    if (!m.tool_calls) { out.push(m); continue; }
+    const results = new Map();
+    for (let j = i + 1; j < messages.length && messages[j].role === 'tool'; j++) results.set(messages[j].tool_call_id, messages[j]);
+    out.push({ ...m, tool_calls: m.tool_calls.map(c => (parseToolArgs(c.function.arguments) ? c : { ...c, function: { ...c.function, arguments: '{}' } })) });
+    for (const c of m.tool_calls) out.push(results.get(c.id) || { role: 'tool', tool_call_id: c.id, content: 'interrupted: no result' });
+  }
+  return out;
+}
+
+// Tool arguments must be a JSON object; anything else returns null.
+export function parseToolArgs(raw) {
+  try {
+    const a = JSON.parse(raw || '{}');
+    return a && typeof a === 'object' && !Array.isArray(a) ? a : null;
+  } catch { return null; }
+}
+
 function atomicPrivateWrite(dest, content) {
   fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
   const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;

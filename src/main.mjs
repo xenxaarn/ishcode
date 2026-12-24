@@ -359,7 +359,7 @@ async function main() {
   if (initialAgent) state.session.agent = initialAgent;
   if (oneShotYes && !promptArgs.length) { out('--yes is only valid with a one-shot prompt\n'); process.exitCode = 2; return; }
   if (promptArgs.length) {
-    if (oneShotYes) cfg.permission = 'auto';
+    cfg.permission = oneShotYes ? 'auto' : 'ask'; // a saved /perm auto must not apply without --yes
     if (!activeKey()) { out('no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n'); process.exit(1); }
     state.session.messages.push({ role: 'user', content: promptArgs.join(' ') }); state.session.title = promptArgs.join(' ').slice(0, 60);
     try { await runTurn(new AbortController().signal); } catch (e) { spinStop(); out(`\n ${red('x ' + safeTerminal(e.message))}\n`); process.exitCode = 1; }
