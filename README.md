@@ -1,6 +1,6 @@
 # ishcode
 
-A tiny terminal coding agent built for **[iSH](https://ishell.app)** (Linux shell on iPhone), but it runs anywhere Node 18+ does.
+A tiny terminal coding agent built for **[iSH](https://ishell.app)** (Linux shell on iPhone), but it runs anywhere Node 14.18+ does.
 
 - **One file, zero dependencies.** No `npm install` on the phone; download `ishcode.mjs` and run it.
 - **Works on iSH's limits.** i686 emulation, limited syscalls, slow disk. It uses plain `node:https` (no `fetch`, no native modules, no `node:sqlite`).
@@ -23,7 +23,7 @@ A tiny terminal coding agent built for **[iSH](https://ishell.app)** (Linux shel
 
 ## Install
 
-You need Node 18 or newer (`node -v`). On iSH, the default Alpine may ship an older Node. If so, use a newer Alpine chroot.
+You need Node 14.18 or newer (`node -v`), which includes the Node shipped with iSH's Alpine 3.14.
 
 ```sh
 wget https://raw.githubusercontent.com/xenxaarn/ishcode/main/dist/ishcode.mjs
@@ -45,16 +45,19 @@ node ishcode.mjs --yes "add a health check to the server"
 node ishcode.mjs --model deepseek/deepseek-v4.1-flash-1214:free "review this project"
 node ishcode.mjs --no-color "explain this project"
 node ishcode.mjs --agent plan "design an auth flow"
+node ishcode.mjs -c          # resume the last session from this directory
 node ishcode.mjs --help
 ```
 
 ## Usage
 
-Type a message. Use `@path/to/file` to attach a file's contents. Paste multi-line text freely (pasted lines are sent as one message). `Ctrl-C` interrupts a running turn; press it twice at an empty prompt to quit.
+Type a message. Use `@path/to/file` to attach a file's contents. Paste multi-line text freely (pasted lines are sent as one message). `Ctrl-C` interrupts a running turn; press it twice at an empty prompt to quit. `Tab` completes `/commands` and `@paths`.
+
+Approval prompts accept `Enter`/`y`, `n`, `a` (allow that tool for this session; explicit rules still apply), or any other text, which denies and tells the model why.
 
 | Command | What it does |
 |---|---|
-| `/model <id>` | Set the model (e.g. `deepseek/deepseek-v4.1-flash-1214:free`) |
+| `/model <id\|n\|part>` | Set the model by id, by number from `/models`, or by part of an id |
 | `/status` | Show model, provider, permission, context, and session status |
 | `/export [md|json] [path]` | Export the active conversation (default: Markdown) |
 | `/retry` | Retry the last unanswered request after a network/API error |

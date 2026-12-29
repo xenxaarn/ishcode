@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-export const VERSION = '0.15.1';
+export const VERSION = '0.17.0';
 export const HOME = os.homedir();
 export const CFG_DIR = path.join(HOME, '.config', 'ishcode');
 export const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -50,5 +50,5 @@ export function persist(k, v) {
     throw e;
   }
 }
-export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0 };
+export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0, grants: new Set(), modelList: [] };
 export const shortModel = () => (cfg.model || '').split('/').pop();

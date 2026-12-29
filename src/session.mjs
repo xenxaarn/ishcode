@@ -51,11 +51,11 @@ export function saveSession() {
   } catch {}
 }
 
-export function listSessions() {
+export function listSessions(limit = 10) {
   try {
     return fs.readdirSync(SESS_DIR).filter(f => f.endsWith('.json')).map(f => {
       try { return { f, t: fs.statSync(path.join(SESS_DIR, f)).mtimeMs }; } catch { return null; }
-    }).filter(Boolean).sort((a, b) => b.t - a.t).slice(0, 10).map(x => {
+    }).filter(Boolean).sort((a, b) => b.t - a.t).slice(0, limit).map(x => {
       try { return JSON.parse(fs.readFileSync(path.join(SESS_DIR, x.f), 'utf8')); } catch { return null; }
     }).filter(Boolean);
   } catch { return []; }

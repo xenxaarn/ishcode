@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import { cfg, state, shortModel } from './config.mjs';
 import { out, cols, purple, green, amber, dim, red, mdLine, safeTerminal, setQuiet, spinStart, spinStop } from './term.mjs';
 import { chatStream } from './api.mjs';
-import { execTool, toolLabel, toolsForAgent } from './tools.mjs';
+import { cap, execTool, toolLabel, toolsForAgent } from './tools.mjs';
 import { toolPermission } from './permissions.mjs';
 import { callMcpTool, getMcpTools, isMcpTool } from './mcp.mjs';
-import { repairHistory, parseToolArgs } from './session.mjs';
+import { repairHistory, parseToolArgs, saveSession } from './session.mjs';
 
 export const ask = (q, signal) => new Promise((resolve, reject) => {
   if (signal && signal.aborted) { reject(new Error('aborted')); return; }
@@ -75,10 +75,15 @@ async function runSubagent(args, signal) {
   }
 }
 
+const REQUEST_MARK = '\n\n[Current request, verbatim]\n';
+
 export async function compact(signal) {
   const m = state.session.messages;
   const users = m.map((x, i) => (x.role === 'user' ? i : -1)).filter(i => i >= 0);
-  const cut = users.length >= 3 ? users[users.length - 2] : users[users.length - 1];
+  let cut = users.length >= 3 ? users[users.length - 2] : users[users.length - 1];
+  // One long turn has no later user message to cut at: keep its last two tool steps instead.
+  const steps = m.map((x, i) => (x.tool_calls ? i : -1)).filter(i => i > (cut || 0));
+  if (steps.length > 2) cut = steps[steps.length - 2];
   if (cut == null || cut <= 0) return false;
   const transcript = m.slice(0, cut).map(x => `[${x.role}] ` + (typeof x.content === 'string' ? x.content : '') + (x.tool_calls ? ' tool_calls: ' + x.tool_calls.map(t => t.function.name + ' ' + t.function.arguments).join('; ') : '')).join('\n').slice(-60000);
   let summary = '';
@@ -89,9 +94,37 @@ export async function compact(signal) {
       const d = j.choices && j.choices[0] && j.choices[0].delta; if (d && d.content) summary += d.content;
     });
   if (!summary.trim()) return false;
-  state.session.messages = [{ role: 'user', content: '[Summary of earlier conversation]\n' + summary.trim() }, { role: 'assistant', content: 'Got it. Continuing.' }, ...m.slice(cut)];
+  const head = { role: 'user', content: '[Summary of earlier conversation]\n' + summary.trim() };
+  const tail = m.slice(cut);
+  if (tail[0].role === 'user') state.session.messages = [head, { role: 'assistant', content: 'Got it. Continuing.' }, ...tail];
+  else {
+    const asked = m.slice(0, cut).filter(x => x.role === 'user').pop();
+    if (asked) {
+      const text = String(asked.content), at = text.indexOf(REQUEST_MARK);
+      head.content += REQUEST_MARK + (at >= 0 ? text.slice(at + REQUEST_MARK.length) : text.slice(0, 4000));
+    }
+    state.session.messages = [head, ...tail];
+  }
   state.lastCtx = 0;
   return true;
+}
+
+// What is about to be approved, in full: the one-line label is cut to screen width.
+export function approvalPreview(name, a, label) {
+  const lines = (value, mark) => {
+    const all = String(value == null ? '' : value).split('\n');
+    const shown = all.slice(0, 12).map(l => mark + l);
+    if (all.length > 12) shown.push(`${mark}... +${all.length - 12} more lines`);
+    return shown.join('\n');
+  };
+  let text = '';
+  if (name === 'bash') text = String(a.command || '') === label ? '' : String(a.command || '');
+  else if (name === 'write') text = lines(a.content, '+ ');
+  else if (name === 'edit') text = lines(a.old_string, '- ') + '\n' + lines(a.new_string, '+ ') + (a.replace_all ? '\n(all matches)' : '');
+  else if (name === 'subagent') text = String(a.task || '');
+  else if (name.startsWith('mcp_')) text = JSON.stringify(a, null, 2);
+  else if (toolLabel(name, a) !== label) text = toolLabel(name, a);
+  return safeTerminal(cap(text, 3000));
 }
 
 export async function runTurn(signal) {
@@ -102,7 +135,7 @@ export async function runTurn(signal) {
       try { if (await compact(signal)) { spinStop(); out(` ${dim('context compacted')}\n`); } } catch (e) { if (e.message === 'aborted') throw e; }
       spinStop();
     }
-    let text = '', pending = '', usage = null, shown = false;
+    let text = '', pending = '', usage = null, shown = false, cutOff = false;
     const calls = []; const t1 = Date.now();
     const agent = state.session.agent || 'build';
     const mcpTools = agent === 'build' ? await getMcpTools() : [];
@@ -117,7 +150,9 @@ export async function runTurn(signal) {
         await chatStream(body, signal, j => {
           if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
           if (j.usage) usage = j.usage;
-          const d = j.choices && j.choices[0] && j.choices[0].delta; if (!d) return;
+          const choice = j.choices && j.choices[0];
+          if (choice && choice.finish_reason === 'length') cutOff = true;
+          const d = choice && choice.delta; if (!d) return;
           if (d.content) {
             first(); text += d.content; pending += d.content;
             let i; while ((i = pending.indexOf('\n')) >= 0) { out(mdLine(pending.slice(0, i), mdSt) + '\n'); pending = pending.slice(i + 1); }
@@ -132,7 +167,7 @@ export async function runTurn(signal) {
       } catch (e) {
         spinStop();
         // Flaky mobile networks: retry as long as nothing has been printed yet.
-        const transient = /^HTTP (429|5)|^timeout$|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|stream closed prematurely/.test(e.message);
+        const transient = /^HTTP (429|5)|^timeout$|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|stream closed prematurely|empty response/.test(e.message);
         if (attempt < 2 && !shown && transient) { calls.length = 0; usage = null; await abortableSleep(2000 * (attempt + 1), signal); continue; }
         throw e;
       }
@@ -145,7 +180,9 @@ export async function runTurn(signal) {
       state.session.messages.push({ role: 'assistant', content: text });
       const dur = (Date.now() - t0) / 1000, sec = Math.max(0.1, (Date.now() - t1) / 1000);
       const toks = usage && usage.completion_tokens ? usage.completion_tokens : Math.round(text.length / 4);
-      out(`\n ${purple('Build')} ${dim(`· ${shortModel()} · ${dur.toFixed(1)}s · ${Math.round(toks / sec)} tok/s`)}\n`);
+      if (cutOff) out(`\n ${amber('reply cut off at the output limit')} ${dim('· say "continue"')}\n`);
+      else if (!text.trim()) out(`\n ${amber('model returned an empty reply')}\n`);
+      out(`\n ${purple(agent[0].toUpperCase() + agent.slice(1))} ${dim(`· ${shortModel()} · ${dur.toFixed(1)}s · ${Math.round(toks / sec)} tok/s`)}\n`);
       return;
     }
     const msgs = state.session.messages;
@@ -158,16 +195,24 @@ export async function runTurn(signal) {
       const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
       out(` ${dim('▸')} ${amber(safeTerminal(c.name))} ${dim(label)}\n`);
       let r;
+      const grant = `${state.session.id}:${c.name}`;
       if (!parsed) r = { ok: false, text: 'Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)' };
       else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
       else {
-        const decision = toolPermission(c.name, a);
+        // A session grant only replaces the default prompt; explicit ask/deny rules still win.
+        const decision = toolPermission(c.name, a, state.grants.has(grant) ? 'auto' : cfg.permission);
         if (decision === 'deny') r = { ok: false, text: `Permission denied by policy for ${c.name}` };
         else if (decision === 'ask') {
           if (!state.rl) r = { ok: false, text: 'Permission requires interactive approval; configure an allow rule or run interactively' };
           else {
-            const ans = (await ask(` ${amber('allow')} ${amber(c.name)} ${dim('[Y/n]')} `, signal)).trim().toLowerCase();
-            if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+            const preview = approvalPreview(c.name, a, label);
+            // Bypasses quiet mode: a subagent's prompt needs its context too.
+            if (preview) preview.split('\n').forEach(l => process.stdout.write(`   ${l}\n`));
+            const typed = (await ask(` ${amber('allow')} ${amber(c.name)} ${dim('[Y/n/a=always]')} `, signal)).trim();
+            const ans = typed.toLowerCase();
+            if (ans === 'a' || ans === 'always') state.grants.add(grant);
+            else if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+            else if (ans && ans !== 'y' && ans !== 'yes') r = { ok: false, text: `User denied permission and said: ${typed}` };
           }
         }
       }
@@ -195,6 +240,8 @@ export async function runTurn(signal) {
       }
       msgs.push({ role: 'tool', tool_call_id: id, content: r.text || '(no output)' });
     }
+    // iOS can kill iSH at any moment; keep every finished step.
+    if (!state.subagentDepth) saveSession();
     if (signal && signal.aborted) throw new Error('aborted');
   }
   out(`\n ${dim('stopped after 40 steps')}\n`);

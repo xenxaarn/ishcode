@@ -3,7 +3,8 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import { spawn } from 'node:child_process';
-import { HOME, VERSION } from './config.mjs';
+import { cfg, HOME, VERSION } from './config.mjs';
+import { toolPermission } from './permissions.mjs';
 import { wire } from './http.mjs';
 
 const P = p => path.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
@@ -151,6 +152,7 @@ function searchFiles(files, { relFor, re, signal }) {
       }
     }
   }
+  if (hits.length >= 200) hits.push('[stopped at 200 matches; narrow the pattern or path]');
   return hits.length ? hits.join('\n') : 'no matches';
 }
 
@@ -169,7 +171,13 @@ function pureGrep(pattern, targetPath, include, signal) {
       files.push(path.join(base, r));
     }
   }
-  return searchFiles(files, { relFor: f => st.isFile() ? (targetPath || f) : path.relative(base, f), re, signal });
+  // Read rules apply to search too, or grep would print what `read` refuses.
+  const rules = Array.isArray(cfg.permissionRules) && cfg.permissionRules.length;
+  const readable = rules ? files.filter(f => toolPermission('read', { path: f }) === 'allow') : files;
+  let text = searchFiles(readable, { relFor: f => st.isFile() ? (targetPath || f) : path.relative(base, f), re, signal });
+  if (readable.length < files.length) text += `\n[${files.length - readable.length} file(s) skipped by read rules]`;
+  if (!st.isFile() && files.length >= 2000) text += '\n[only the first 2000 files were searched]';
+  return text;
 }
 
 function fetchText(url, depth = 0, signal = null) {
@@ -219,8 +227,12 @@ export async function execTool(name, a, signal) {
         if (isBinary(raw)) return { ok: false, text: 'Error: refusing to display a binary file' };
         const off = Math.max(1, Math.floor(Number(a.offset) || 1));
         const lim = Math.min(5000, Math.max(1, Math.floor(Number(a.limit) || 2000)));
-        const lines = raw.toString('utf8').split('\n').slice(off - 1, off - 1 + lim);
-        return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}\t${l}`).join('\n'), 30000) };
+        const all = raw.toString('utf8').split('\n');
+        const total = all[all.length - 1] === '' ? all.length - 1 : all.length;
+        const lines = all.slice(off - 1, off - 1 + lim);
+        const end = off - 1 + lines.length;
+        const more = end < total ? `\n[lines ${off}-${end} of ${total}; use offset ${end + 1} for more]` : '';
+        return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}\t${l}`).join('\n'), 30000) + more };
       }
       case 'write': {
         if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
@@ -252,7 +264,7 @@ export async function execTool(name, a, signal) {
         snap(f); writeAtomic(f, updated, mode);
         return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? 's' : ''})`, diff: lineDiff(t, updated) };
       }
-      case 'glob': { const acc = []; walk(P(a.path || '.'), globRe(a.pattern), acc); return { ok: true, text: acc.join('\n') || 'no matches' }; }
+      case 'glob': { const acc = []; walk(P(a.path || '.'), globRe(a.pattern), acc); return { ok: true, text: (acc.join('\n') || 'no matches') + (acc.length >= 300 ? '\n[stopped at 300 matches]' : '') }; }
       case 'grep': { return { ok: true, text: pureGrep(a.pattern, a.path, a.include, signal) }; }
       case 'webfetch': { const r = await fetchText(a.url, 0, signal); return { ok: r.status < 400, text: cap(`[${r.status}]\n` + htmlText(r.body), 15000) }; }
       default: return { ok: false, text: 'Error: unknown tool ' + name };

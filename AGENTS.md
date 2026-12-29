@@ -3,7 +3,7 @@
 ishcode is a tiny terminal coding agent for iSH (Linux shell on iPhone), written as a zero-dependency ESM Node.js CLI that esbuild bundles into `dist/ishcode.mjs`.
 
 ## Build / Run
-- Node >=18. No runtime deps; only dev dep is esbuild.
+- Node >=14.18 at runtime (tests need Node 18+). No runtime deps; only dev dep is esbuild.
 - Build: `npm install && npm run build` (esbuild bundles `src/main.mjs` → `dist/ishcode.mjs`).
 - Run: `node dist/ishcode.mjs` or download the bundle. Config via `~/.config/ishcode/config.json`; env overrides `OPENROUTER_API_KEY`, `ISHCODE_BASE`, `ISHCODE_PROVIDER`.
 
@@ -15,7 +15,8 @@ ishcode is a tiny terminal coding agent for iSH (Linux shell on iPhone), written
 - `src/permissions.mjs` — ordered resource-scoped allow/ask/deny rules.
 - `src/mcp.mjs` — optional local stdio MCP client; `src/worktree.mjs` — Git worktree helpers.
 - `src/term.mjs` — ANSI helpers, panels, markdown-lite, spinner.
-- `src/session.mjs` — JSON sessions and exports; `src/config.mjs` — config/shared state; `src/http.mjs` — HTTP wire helper; `polyfill.cjs` — AbortController shim for iSH.
+- `src/session.mjs` — JSON sessions and exports; `src/config.mjs` — config/shared state; `src/http.mjs` — HTTP wire helper; `src/polyfill.mjs` — AbortController shim for Node 14.
+- `src/complete.mjs` — Tab completion.
 - `dist/` — built bundle. `README.md` — full docs.
 
 ## Conventions

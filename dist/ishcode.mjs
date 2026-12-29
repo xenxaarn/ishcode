@@ -1,15 +1,48 @@
 #!/usr/bin/env node
 
+// src/polyfill.mjs
+if (typeof globalThis.AbortController === "undefined") {
+  globalThis.AbortController = class AbortController {
+    constructor() {
+      this._listeners = [];
+      this.signal = {
+        aborted: false,
+        addEventListener: (type, fn2, opts) => {
+          if (type !== "abort") return;
+          if (opts && opts.once) {
+            const wrap = () => {
+              this.signal.removeEventListener("abort", wrap);
+              fn2();
+            };
+            wrap._orig = fn2;
+            this._listeners.push(wrap);
+          } else {
+            this._listeners.push(fn2);
+          }
+        },
+        removeEventListener: (type, fn2) => {
+          this._listeners = this._listeners.filter((f) => f !== fn2 && f._orig !== fn2);
+        }
+      };
+    }
+    abort() {
+      if (this.signal.aborted) return;
+      this.signal.aborted = true;
+      this._listeners.slice().forEach((fn2) => fn2());
+    }
+  };
+}
+
 // src/main.mjs
-import fs7 from "node:fs";
-import path6 from "node:path";
+import fs9 from "node:fs";
+import path7 from "node:path";
 import readline from "node:readline";
 
 // src/config.mjs
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-var VERSION = "0.15.1";
+var VERSION = "0.17.0";
 var HOME = os.homedir();
 var CFG_DIR = path.join(HOME, ".config", "ishcode");
 var CFG_FILE = path.join(CFG_DIR, "config.json");
@@ -74,7 +107,7 @@ function persist(k, v) {
     throw e;
   }
 }
-var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0 };
+var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0, grants: /* @__PURE__ */ new Set(), modelList: [] };
 var shortModel = () => (cfg.model || "").split("/").pop();
 
 // src/term.mjs
@@ -97,7 +130,7 @@ var BG = "\x1B[48;5;235m";
 var RST = "\x1B[0m";
 var fmtK = (n) => n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : String(n);
 function safeTerminal(text) {
-  return String(text).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+  return String(text).replace(/\r\n?/g, "\n").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
 }
 function panel(text) {
   const inner = Math.max(10, cols() - 3);
@@ -217,7 +250,7 @@ function toAnthropicBody(body) {
     description: t.function.description,
     input_schema: t.function.parameters
   }));
-  const out2 = { model: body.model, max_tokens: 4096, stream: true, messages };
+  const out2 = { model: body.model, max_tokens: 8192, stream: true, messages };
   if (system2) out2.system = system2;
   if (tools.length) out2.tools = tools;
   return out2;
@@ -286,9 +319,12 @@ function anthropicStream(body, signal, onChunk) {
               const ti = blockToToolIdx.get(ev.index) ?? 0;
               onChunk({ choices: [{ delta: { tool_calls: [{ index: ti, function: { arguments: ev.delta.partial_json } }] } }] });
             }
-          } else if (ev.type === "message_delta" && ev.usage) {
-            outToks = ev.usage.output_tokens || outToks;
-            onChunk({ usage: { prompt_tokens: promptToks, completion_tokens: outToks } });
+          } else if (ev.type === "message_delta") {
+            if (ev.delta && ev.delta.stop_reason === "max_tokens") onChunk({ choices: [{ delta: {}, finish_reason: "length" }] });
+            if (ev.usage) {
+              outToks = ev.usage.output_tokens || outToks;
+              onChunk({ usage: { prompt_tokens: promptToks, completion_tokens: outToks } });
+            }
           }
         } catch (e) {
           req.destroy();
@@ -349,11 +385,12 @@ function openaiStream(body, signal, onChunk) {
         res.on("error", (err) => finish(err));
         return;
       }
-      let buf = "";
+      let buf = "", head = "", sawData = false;
       res.setEncoding("utf8");
       const handleLine = (raw) => {
         const line = raw.trim();
         if (!line.startsWith("data:")) return;
+        sawData = true;
         const p = line.slice(5).trim();
         if (p === "[DONE]") return;
         let j;
@@ -370,6 +407,7 @@ function openaiStream(body, signal, onChunk) {
         }
       };
       res.on("data", (d) => {
+        if (head.length < 300) head += d.slice(0, 300 - head.length);
         buf += d;
         let i;
         while ((i = buf.indexOf("\n")) >= 0) {
@@ -381,7 +419,7 @@ function openaiStream(body, signal, onChunk) {
       });
       res.on("end", () => {
         if (buf.trim()) handleLine(buf);
-        finish();
+        finish(sawData ? void 0 : new Error(head.trim() ? `unexpected API response: ${head.trim()}` : "empty response from API"));
       });
       res.on("error", (err) => finish(err));
       res.on("close", () => {
@@ -396,21 +434,16 @@ function chatStream(body, signal, onChunk) {
   return isAnthropic() ? anthropicStream(body, signal, onChunk) : openaiStream(body, signal, onChunk);
 }
 var modelsCache = null;
-var modelsCacheBase = "";
+var modelsCacheUrl = "";
 function getModels() {
-  if (isAnthropic()) {
-    return Promise.resolve([
-      { id: "claude-sonnet-4-20250514", context_length: 2e5 },
-      { id: "claude-3-5-haiku-20241022", context_length: 2e5 },
-      { id: "claude-3-7-sonnet-20250219", context_length: 2e5 }
-    ]);
-  }
-  const base = cfg.baseURL.replace(/\/$/, "");
-  if (modelsCache && modelsCacheBase === base) return Promise.resolve(modelsCache);
+  const anthropic = isAnthropic();
+  const url = anthropic ? anthropicEndpoint().u.href.replace(/\/messages$/, "/models") + "?limit=100" : cfg.baseURL.replace(/\/$/, "") + "/models";
+  if (modelsCache && modelsCacheUrl === url) return Promise.resolve(modelsCache);
+  const headers = anthropic ? { "x-api-key": activeKey(), "anthropic-version": "2023-06-01" } : { Authorization: "Bearer " + activeKey() };
   return new Promise((resolve, reject) => {
-    const u = new URL(base + "/models");
+    const u = new URL(url);
     const lib = u.protocol === "http:" ? http : https;
-    const req = lib.get(u, { headers: { Authorization: "Bearer " + activeKey() } }, (res) => {
+    const req = lib.get(u, { headers }, (res) => {
       let b = "";
       res.setEncoding("utf8");
       res.on("data", (d) => b += d);
@@ -426,8 +459,8 @@ function getModels() {
             reject(new Error("invalid models response"));
             return;
           }
-          modelsCache = parsed.data;
-          modelsCacheBase = base;
+          modelsCache = anthropic ? parsed.data.map((m) => ({ id: m.id, context_length: m.max_input_tokens || 2e5 })) : parsed.data;
+          modelsCacheUrl = url;
           resolve(modelsCache);
         } catch (e) {
           reject(e);
@@ -439,17 +472,44 @@ function getModels() {
   });
 }
 async function ctxLenFor(model) {
+  const fallback = isAnthropic() ? 2e5 : 0;
   try {
     const m = (await getModels()).find((x) => x.id === model);
-    return m && m.context_length || 0;
+    return m && m.context_length || fallback;
   } catch {
-    return 0;
+    return fallback;
+  }
+}
+function resolveModel(arg, ids, listed = []) {
+  if (ids.includes(arg)) return { model: arg };
+  if (/^\d+$/.test(arg)) return listed[arg - 1] ? { model: listed[arg - 1] } : { matches: [] };
+  if (arg.includes("/")) return { model: arg };
+  const matches = ids.filter((id) => id.toLowerCase().includes(arg.toLowerCase()));
+  if (matches.length > 1) return { matches };
+  return { model: matches[0] || arg };
+}
+
+// src/complete.mjs
+import fs2 from "node:fs";
+import path2 from "node:path";
+function completeLine(line, commands) {
+  if (/^\/[^\s/]*$/.test(line)) return [commands.map((c) => "/" + c).filter((c) => c.startsWith(line)), line];
+  const match = line.match(/(?:^|\s)@([^\s]*)$/);
+  if (!match) return [[], line];
+  const typed = match[1];
+  const dir = typed.slice(0, typed.lastIndexOf("/") + 1), base = typed.slice(dir.length);
+  try {
+    const root = path2.resolve(process.cwd(), (dir || ".").replace(/^~(?=$|\/)/, HOME));
+    const hits = fs2.readdirSync(root, { withFileTypes: true }).filter((e) => e.name.startsWith(base) && (base.startsWith(".") || !e.name.startsWith("."))).map((e) => dir + e.name + (e.isDirectory() ? "/" : "")).sort();
+    return [hits, typed];
+  } catch {
+    return [[], typed];
   }
 }
 
 // src/session.mjs
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 function newSession() {
   return { id: Date.now().toString(36), cwd: process.cwd(), title: "", agent: "build", messages: [] };
 }
@@ -478,19 +538,19 @@ function parseToolArgs(raw) {
   }
 }
 function atomicPrivateWrite(dest, content) {
-  fs2.mkdirSync(path2.dirname(dest), { recursive: true, mode: 448 });
+  fs3.mkdirSync(path3.dirname(dest), { recursive: true, mode: 448 });
   const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs2.writeFileSync(tmp, content, { mode: 384 });
-    fs2.chmodSync(tmp, 384);
-    fs2.renameSync(tmp, dest);
+    fs3.writeFileSync(tmp, content, { mode: 384 });
+    fs3.chmodSync(tmp, 384);
+    fs3.renameSync(tmp, dest);
     try {
-      fs2.chmodSync(dest, 384);
+      fs3.chmodSync(dest, 384);
     } catch {
     }
   } catch (e) {
     try {
-      fs2.unlinkSync(tmp);
+      fs3.unlinkSync(tmp);
     } catch {
     }
     throw e;
@@ -500,26 +560,26 @@ function saveSession() {
   const s = state.session;
   if (!s || !s.messages.length) return;
   try {
-    fs2.mkdirSync(SESS_DIR, { recursive: true, mode: 448 });
+    fs3.mkdirSync(SESS_DIR, { recursive: true, mode: 448 });
     try {
-      fs2.chmodSync(SESS_DIR, 448);
+      fs3.chmodSync(SESS_DIR, 448);
     } catch {
     }
-    atomicPrivateWrite(path2.join(SESS_DIR, s.id + ".json"), JSON.stringify(s));
+    atomicPrivateWrite(path3.join(SESS_DIR, s.id + ".json"), JSON.stringify(s));
   } catch {
   }
 }
-function listSessions() {
+function listSessions(limit = 10) {
   try {
-    return fs2.readdirSync(SESS_DIR).filter((f) => f.endsWith(".json")).map((f) => {
+    return fs3.readdirSync(SESS_DIR).filter((f) => f.endsWith(".json")).map((f) => {
       try {
-        return { f, t: fs2.statSync(path2.join(SESS_DIR, f)).mtimeMs };
+        return { f, t: fs3.statSync(path3.join(SESS_DIR, f)).mtimeMs };
       } catch {
         return null;
       }
-    }).filter(Boolean).sort((a, b) => b.t - a.t).slice(0, 10).map((x) => {
+    }).filter(Boolean).sort((a, b) => b.t - a.t).slice(0, limit).map((x) => {
       try {
-        return JSON.parse(fs2.readFileSync(path2.join(SESS_DIR, x.f), "utf8"));
+        return JSON.parse(fs3.readFileSync(path3.join(SESS_DIR, x.f), "utf8"));
       } catch {
         return null;
       }
@@ -559,44 +619,153 @@ function renderSession(session, format = "md") {
 }
 function exportSession(session, format = "md", destination) {
   if (!["md", "json"].includes(format)) throw new Error("format must be md or json");
-  const dest = path2.resolve(process.cwd(), String(destination || `ishcode-session.${format}`).replace(/^~(?=$|\/)/, HOME));
+  const dest = path3.resolve(process.cwd(), String(destination || `ishcode-session.${format}`).replace(/^~(?=$|\/)/, HOME));
   atomicPrivateWrite(dest, renderSession(session, format));
   return dest;
 }
 
 // src/agent.mjs
-import fs5 from "node:fs";
+import fs7 from "node:fs";
 
 // src/tools.mjs
-import fs3 from "node:fs";
-import path3 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
 import http2 from "node:http";
 import https2 from "node:https";
 import { spawn } from "node:child_process";
-var P = (p) => path3.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
+
+// src/permissions.mjs
+import fs4 from "node:fs";
+import path4 from "node:path";
+var DEFAULTS2 = {
+  bash: { action: "shell", resource: (a) => a.command || "" },
+  write: { action: "edit", resource: (a) => a.path || "" },
+  edit: { action: "edit", resource: (a) => a.path || "" },
+  read: { action: "read", resource: (a) => a.path || "" },
+  glob: { action: "glob", resource: (a) => a.pattern || "" },
+  grep: { action: "grep", resource: (a) => a.pattern || "" },
+  webfetch: { action: "webfetch", resource: (a) => a.url || "" },
+  subagent: { action: "subagent", resource: (a) => a.agent || "explore" }
+};
+function wildcard(pattern, value) {
+  let source = "";
+  for (const ch of String(pattern)) {
+    if (ch === "*") source += ".*";
+    else if (ch === "?") source += ".";
+    else source += "\\^$+?.()|[]{}".includes(ch) ? "\\" + ch : ch;
+  }
+  try {
+    return new RegExp("^" + source + "$", "s").test(String(value));
+  } catch {
+    return false;
+  }
+}
+function matchRules(action, values, allowValues = values) {
+  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
+  let decision = null;
+  for (const rule of rules) {
+    if (!rule || typeof rule !== "object") continue;
+    if (typeof rule.action !== "string" || !wildcard(rule.action, action)) continue;
+    if (typeof rule.resource !== "string" || !["allow", "ask", "deny"].includes(rule.effect)) continue;
+    const candidates = rule.effect === "allow" ? allowValues : values;
+    if (candidates.some((v) => wildcard(rule.resource, v))) decision = rule.effect;
+  }
+  return decision;
+}
+function permissionFor(action, resource = "", fallback = "ask") {
+  return matchRules(action, [resource]) || fallback;
+}
+var RANK = { allow: 0, ask: 1, deny: 2 };
+function shellPermission(command2, fallback) {
+  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
+  const exact = rules.some((r) => r && r.effect === "allow" && r.resource === command2);
+  const whole = matchRules("shell", [command2]);
+  if (whole === "deny") return "deny";
+  const inner = command2.split(/\n|;|&|\||`|\(|\)|\{|\}/).map((p) => p.replace(/\$$/, "").trim()).filter(Boolean);
+  if (inner.some((part) => matchRules("shell", [part]) === "deny")) return "deny";
+  const plain = command2.replace(/\d*>&\d+/g, "").replace(/\d*>\s*\/dev\/null/g, "");
+  const parts = plain.split(/\n|;|&&|\|\||\||&/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2 && !/[`>]|\$\(|<\(/.test(plain)) return whole || fallback;
+  if (exact && whole === "allow") return "allow";
+  let worst = "allow";
+  for (const part of parts) {
+    const d = matchRules("shell", [part]) || fallback;
+    if (RANK[d] > RANK[worst]) worst = d;
+  }
+  if (/[`>]|\$\(|<\(/.test(plain) && RANK[fallback] > RANK[worst]) worst = fallback;
+  return worst;
+}
+function realResolve(target) {
+  let head = target;
+  const tail = [];
+  for (; ; ) {
+    try {
+      return path4.join(fs4.realpathSync(head), ...tail);
+    } catch {
+    }
+    const up = path4.dirname(head);
+    if (up === head) return target;
+    tail.unshift(path4.basename(head));
+    head = up;
+  }
+}
+function pathPermission(action, raw, fallback) {
+  if (!raw) return permissionFor(action, raw, fallback);
+  const abs = path4.resolve(process.cwd(), raw.replace(/^~(?=$|\/)/, HOME));
+  const rel = path4.relative(process.cwd(), abs) || ".";
+  const target = realResolve(abs);
+  const realRel = path4.relative(realResolve(process.cwd()), target) || ".";
+  const allowed = realRel === rel ? [rel, abs, target] : [realRel, target];
+  return matchRules(action, [raw, rel, abs, realRel, target], allowed) || fallback;
+}
+function toolPermission(name, args = {}, mode = cfg.permission) {
+  const spec = DEFAULTS2[name];
+  if (spec) {
+    const sensitive = ["bash", "write", "edit", "subagent"].includes(name);
+    const fallback = sensitive ? mode === "auto" ? "allow" : "ask" : "allow";
+    const resource = String(spec.resource(args));
+    if (name === "bash") return shellPermission(resource, fallback);
+    if (["read", "write", "edit"].includes(name)) return pathPermission(spec.action, resource, fallback);
+    return permissionFor(spec.action, resource, fallback);
+  }
+  if (name.startsWith("mcp_")) {
+    return permissionFor(name, "*", mode === "auto" ? "allow" : "ask");
+  }
+  return "deny";
+}
+function validatePermissionRule(rule) {
+  if (!rule || typeof rule !== "object") throw new Error("invalid permission rule");
+  if (typeof rule.action !== "string" || !/^[a-z*?][a-z0-9_*?-]{0,63}$/i.test(rule.action)) throw new Error("invalid action");
+  if (typeof rule.resource !== "string" || !rule.resource.trim() || rule.resource.length > 300) throw new Error("resource must be 1\u2013300 characters");
+  if (!["allow", "ask", "deny"].includes(rule.effect)) throw new Error("effect must be allow, ask, or deny");
+  return { action: rule.action, resource: rule.resource, effect: rule.effect };
+}
+
+// src/tools.mjs
+var P = (p) => path5.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
 var cap = (s, n = 2e4) => s.length > n ? s.slice(0, n / 2) + "\n...[truncated]...\n" + s.slice(-n / 2) : s;
 var isBinary = (buf) => buf.subarray(0, 512).includes(0);
 var undoStack = [];
 function snap(f) {
-  const ex = fs3.existsSync(f);
+  const ex = fs5.existsSync(f);
   if (ex) {
-    if (fs3.statSync(f).size > 1e6) {
+    if (fs5.statSync(f).size > 1e6) {
       undoStack.push({ f, skipped: true });
       return;
     }
   }
-  undoStack.push({ f, existed: ex, content: ex ? fs3.readFileSync(f, "utf8") : null, mode: ex ? fs3.statSync(f).mode & 511 : null });
+  undoStack.push({ f, existed: ex, content: ex ? fs5.readFileSync(f, "utf8") : null, mode: ex ? fs5.statSync(f).mode & 511 : null });
   if (undoStack.length > 50) undoStack.shift();
 }
 function writeAtomic(f, content, mode) {
   const tmp = `${f}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs3.writeFileSync(tmp, content, { mode: mode == null ? 438 : mode });
-    if (mode != null) fs3.chmodSync(tmp, mode);
-    fs3.renameSync(tmp, f);
+    fs5.writeFileSync(tmp, content, { mode: mode == null ? 438 : mode });
+    if (mode != null) fs5.chmodSync(tmp, mode);
+    fs5.renameSync(tmp, f);
   } catch (e) {
     try {
-      fs3.unlinkSync(tmp);
+      fs5.unlinkSync(tmp);
     } catch {
     }
     throw e;
@@ -605,15 +774,15 @@ function writeAtomic(f, content, mode) {
 function undo() {
   const s = undoStack.pop();
   if (!s) return null;
-  if (s.skipped) throw new Error(`cannot undo ${path3.relative(process.cwd(), s.f) || s.f}: it was over 1 MB, no snapshot kept`);
+  if (s.skipped) throw new Error(`cannot undo ${path5.relative(process.cwd(), s.f) || s.f}: it was over 1 MB, no snapshot kept`);
   if (s.existed) writeAtomic(s.f, s.content, s.mode);
   else {
     try {
-      fs3.unlinkSync(s.f);
+      fs5.unlinkSync(s.f);
     } catch {
     }
   }
-  return path3.relative(process.cwd(), s.f) || s.f;
+  return path5.relative(process.cwd(), s.f) || s.f;
 }
 function lineDiff(a, b) {
   const A = a.split("\n"), B = b.split("\n");
@@ -632,9 +801,9 @@ function expandMentions(text) {
     if (seen.has(p)) continue;
     seen.add(p);
     try {
-      const st = fs3.statSync(p);
+      const st = fs5.statSync(p);
       if (st.isFile() && st.size < 1e5) {
-        const raw = fs3.readFileSync(p);
+        const raw = fs5.readFileSync(p);
         if (isBinary(raw)) {
           att.push(`${m[1]} (skipped binary)`);
           continue;
@@ -746,7 +915,7 @@ function walk(root, re, acc, rel = "", max = 300) {
   if (acc.length >= max) return;
   let ents;
   try {
-    ents = fs3.readdirSync(path3.join(root, rel), { withFileTypes: true });
+    ents = fs5.readdirSync(path5.join(root, rel), { withFileTypes: true });
   } catch {
     return;
   }
@@ -765,9 +934,9 @@ function searchFiles(files, { relFor, re, signal }) {
     if (hits.length >= 200) break;
     let raw;
     try {
-      const fst = fs3.statSync(f);
+      const fst = fs5.statSync(f);
       if (fst.size > 2e6) continue;
-      raw = fs3.readFileSync(f);
+      raw = fs5.readFileSync(f);
     } catch {
       continue;
     }
@@ -781,6 +950,7 @@ function searchFiles(files, { relFor, re, signal }) {
       }
     }
   }
+  if (hits.length >= 200) hits.push("[stopped at 200 matches; narrow the pattern or path]");
   return hits.length ? hits.join("\n") : "no matches";
 }
 function pureGrep(pattern, targetPath, include, signal) {
@@ -788,17 +958,23 @@ function pureGrep(pattern, targetPath, include, signal) {
   const base = P(targetPath || ".");
   const incRe = include ? globRe(include) : null;
   const files = [];
-  const st = fs3.statSync(base);
+  const st = fs5.statSync(base);
   if (st.isFile()) files.push(base);
   else {
     const rels = [];
     walk(base, /.*/, rels, "", 2e3);
     for (const r of rels) {
-      if (incRe && !incRe.test(path3.basename(r)) && !incRe.test(r)) continue;
-      files.push(path3.join(base, r));
+      if (incRe && !incRe.test(path5.basename(r)) && !incRe.test(r)) continue;
+      files.push(path5.join(base, r));
     }
   }
-  return searchFiles(files, { relFor: (f) => st.isFile() ? targetPath || f : path3.relative(base, f), re, signal });
+  const rules = Array.isArray(cfg.permissionRules) && cfg.permissionRules.length;
+  const readable = rules ? files.filter((f) => toolPermission("read", { path: f }) === "allow") : files;
+  let text = searchFiles(readable, { relFor: (f) => st.isFile() ? targetPath || f : path5.relative(base, f), re, signal });
+  if (readable.length < files.length) text += `
+[${files.length - readable.length} file(s) skipped by read rules]`;
+  if (!st.isFile() && files.length >= 2e3) text += "\n[only the first 2000 files were searched]";
+  return text;
 }
 function fetchText(url, depth = 0, signal = null) {
   return new Promise((resolve, reject) => {
@@ -858,28 +1034,33 @@ async function execTool(name, a, signal) {
       }
       case "read": {
         const f = P(a.path);
-        const st = fs3.statSync(f);
-        if (st.isDirectory()) return { ok: true, text: cap(fs3.readdirSync(f, { withFileTypes: true }).map((e) => e.name + (e.isDirectory() ? "/" : "")).join("\n"), 3e4) };
+        const st = fs5.statSync(f);
+        if (st.isDirectory()) return { ok: true, text: cap(fs5.readdirSync(f, { withFileTypes: true }).map((e) => e.name + (e.isDirectory() ? "/" : "")).join("\n"), 3e4) };
         if (st.size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use a smaller range or shell tools" };
-        const raw = fs3.readFileSync(f);
+        const raw = fs5.readFileSync(f);
         if (isBinary(raw)) return { ok: false, text: "Error: refusing to display a binary file" };
         const off = Math.max(1, Math.floor(Number(a.offset) || 1));
         const lim = Math.min(5e3, Math.max(1, Math.floor(Number(a.limit) || 2e3)));
-        const lines = raw.toString("utf8").split("\n").slice(off - 1, off - 1 + lim);
-        return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}	${l}`).join("\n"), 3e4) };
+        const all = raw.toString("utf8").split("\n");
+        const total = all[all.length - 1] === "" ? all.length - 1 : all.length;
+        const lines = all.slice(off - 1, off - 1 + lim);
+        const end = off - 1 + lines.length;
+        const more = end < total ? `
+[lines ${off}-${end} of ${total}; use offset ${end + 1} for more]` : "";
+        return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}	${l}`).join("\n"), 3e4) + more };
       }
       case "write": {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
         if (typeof a.content !== "string") return { ok: false, text: "Error: content must be a string" };
         const f = P(a.path);
-        const had = fs3.existsSync(f);
-        if (had && fs3.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to overwrite a symbolic link" };
-        if (had && fs3.statSync(f).size > 2e6) return { ok: false, text: "Error: refusing to replace files over 2 MB; use shell tools instead" };
-        if (had && fs3.statSync(f).isFile() && isBinary(fs3.readFileSync(f).subarray(0, 512))) return { ok: false, text: "Error: refusing to overwrite a binary file" };
-        const old = had ? fs3.readFileSync(f, "utf8") : "";
-        const mode = had ? fs3.statSync(f).mode & 511 : null;
+        const had = fs5.existsSync(f);
+        if (had && fs5.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to overwrite a symbolic link" };
+        if (had && fs5.statSync(f).size > 2e6) return { ok: false, text: "Error: refusing to replace files over 2 MB; use shell tools instead" };
+        if (had && fs5.statSync(f).isFile() && isBinary(fs5.readFileSync(f).subarray(0, 512))) return { ok: false, text: "Error: refusing to overwrite a binary file" };
+        const old = had ? fs5.readFileSync(f, "utf8") : "";
+        const mode = had ? fs5.statSync(f).mode & 511 : null;
         snap(f);
-        fs3.mkdirSync(path3.dirname(f), { recursive: true });
+        fs5.mkdirSync(path5.dirname(f), { recursive: true });
         writeAtomic(f, a.content, mode);
         return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split("\n"), at: 1, isNew: true } };
       }
@@ -887,16 +1068,16 @@ async function execTool(name, a, signal) {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
         if (typeof a.old_string !== "string" || typeof a.new_string !== "string") return { ok: false, text: "Error: old_string and new_string must be strings" };
         const f = P(a.path);
-        if (fs3.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to edit a symbolic link" };
-        if (fs3.statSync(f).size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use shell tools instead" };
-        const raw = fs3.readFileSync(f);
+        if (fs5.lstatSync(f).isSymbolicLink()) return { ok: false, text: "Error: refusing to edit a symbolic link" };
+        if (fs5.statSync(f).size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use shell tools instead" };
+        const raw = fs5.readFileSync(f);
         if (isBinary(raw.subarray(0, 512))) return { ok: false, text: "Error: refusing to edit a binary file" };
         const t = raw.toString("utf8");
         const n = a.old_string ? t.split(a.old_string).length - 1 : 0;
         if (n === 0) return { ok: false, text: "Error: old_string not found" };
         if (n > 1 && !a.replace_all) return { ok: false, text: `Error: old_string matches ${n} times; add context or set replace_all` };
         const updated = t.split(a.old_string).join(a.new_string);
-        const mode = fs3.statSync(f).mode & 511;
+        const mode = fs5.statSync(f).mode & 511;
         snap(f);
         writeAtomic(f, updated, mode);
         return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? "s" : ""})`, diff: lineDiff(t, updated) };
@@ -904,7 +1085,7 @@ async function execTool(name, a, signal) {
       case "glob": {
         const acc = [];
         walk(P(a.path || "."), globRe(a.pattern), acc);
-        return { ok: true, text: acc.join("\n") || "no matches" };
+        return { ok: true, text: (acc.join("\n") || "no matches") + (acc.length >= 300 ? "\n[stopped at 300 matches]" : "") };
       }
       case "grep": {
         return { ok: true, text: pureGrep(a.pattern, a.path, a.include, signal) };
@@ -923,95 +1104,8 @@ async function execTool(name, a, signal) {
 }
 var toolLabel = (n, a) => ({ bash: a.command, read: a.path, write: a.path, edit: a.path, glob: a.pattern, grep: a.pattern + (a.path ? " " + a.path : ""), webfetch: a.url })[n] || "";
 
-// src/permissions.mjs
-import path4 from "node:path";
-var DEFAULTS2 = {
-  bash: { action: "shell", resource: (a) => a.command || "" },
-  write: { action: "edit", resource: (a) => a.path || "" },
-  edit: { action: "edit", resource: (a) => a.path || "" },
-  read: { action: "read", resource: (a) => a.path || "" },
-  glob: { action: "glob", resource: (a) => a.pattern || "" },
-  grep: { action: "grep", resource: (a) => a.pattern || "" },
-  webfetch: { action: "webfetch", resource: (a) => a.url || "" },
-  subagent: { action: "subagent", resource: (a) => a.agent || "explore" }
-};
-function wildcard(pattern, value) {
-  let source = "";
-  for (const ch of String(pattern)) {
-    if (ch === "*") source += ".*";
-    else if (ch === "?") source += ".";
-    else source += "\\^$+?.()|[]{}".includes(ch) ? "\\" + ch : ch;
-  }
-  try {
-    return new RegExp("^" + source + "$", "s").test(String(value));
-  } catch {
-    return false;
-  }
-}
-function matchRules(action, values, allowValues = values) {
-  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
-  let decision = null;
-  for (const rule of rules) {
-    if (!rule || typeof rule !== "object") continue;
-    if (typeof rule.action !== "string" || !wildcard(rule.action, action)) continue;
-    if (typeof rule.resource !== "string" || !["allow", "ask", "deny"].includes(rule.effect)) continue;
-    const candidates = rule.effect === "allow" ? allowValues : values;
-    if (candidates.some((v) => wildcard(rule.resource, v))) decision = rule.effect;
-  }
-  return decision;
-}
-function permissionFor(action, resource = "", fallback = "ask") {
-  return matchRules(action, [resource]) || fallback;
-}
-var RANK = { allow: 0, ask: 1, deny: 2 };
-function shellPermission(command2, fallback) {
-  const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
-  const exact = rules.some((r) => r && r.effect === "allow" && r.resource === command2);
-  const whole = matchRules("shell", [command2]);
-  if (whole === "deny") return "deny";
-  const plain = command2.replace(/\d*>&\d+/g, "").replace(/\d*>\s*\/dev\/null/g, "");
-  const parts = plain.split(/\n|;|&&|\|\||\||&/).map((p) => p.trim()).filter(Boolean);
-  if (parts.length < 2 && !/[`>]|\$\(|<\(/.test(plain)) return whole || fallback;
-  if (exact && whole === "allow") return "allow";
-  let worst = "allow";
-  for (const part of parts) {
-    const d = matchRules("shell", [part]) || fallback;
-    if (RANK[d] > RANK[worst]) worst = d;
-  }
-  if (/[`>]|\$\(|<\(/.test(plain) && RANK[fallback] > RANK[worst]) worst = fallback;
-  return worst;
-}
-function pathPermission(action, raw, fallback) {
-  if (!raw) return permissionFor(action, raw, fallback);
-  const abs = path4.resolve(process.cwd(), raw.replace(/^~(?=$|\/)/, HOME));
-  const real = [path4.relative(process.cwd(), abs) || ".", abs];
-  return matchRules(action, [raw, ...real], real) || fallback;
-}
-function toolPermission(name, args = {}) {
-  const spec = DEFAULTS2[name];
-  if (spec) {
-    const sensitive = ["bash", "write", "edit", "subagent"].includes(name);
-    const fallback = sensitive ? cfg.permission === "auto" ? "allow" : "ask" : "allow";
-    const resource = String(spec.resource(args));
-    if (name === "bash") return shellPermission(resource, fallback);
-    if (["read", "write", "edit"].includes(name)) return pathPermission(spec.action, resource, fallback);
-    return permissionFor(spec.action, resource, fallback);
-  }
-  if (name.startsWith("mcp_")) {
-    return permissionFor(name, "*", cfg.permission === "auto" ? "allow" : "ask");
-  }
-  return "deny";
-}
-function validatePermissionRule(rule) {
-  if (!rule || typeof rule !== "object") throw new Error("invalid permission rule");
-  if (typeof rule.action !== "string" || !/^[a-z*?][a-z0-9_*?-]{0,63}$/i.test(rule.action)) throw new Error("invalid action");
-  if (typeof rule.resource !== "string" || !rule.resource.trim() || rule.resource.length > 300) throw new Error("resource must be 1\u2013300 characters");
-  if (!["allow", "ask", "deny"].includes(rule.effect)) throw new Error("effect must be allow, ask, or deny");
-  return { action: rule.action, resource: rule.resource, effect: rule.effect };
-}
-
 // src/mcp.mjs
-import fs4 from "node:fs";
+import fs6 from "node:fs";
 import { spawn as spawn2 } from "node:child_process";
 var runtimes = /* @__PURE__ */ new Map();
 var toolIndex = /* @__PURE__ */ new Map();
@@ -1025,9 +1119,9 @@ var REQUEST_TIMEOUT = 6e4;
 function readConfig(configPath = MCP_FILE) {
   let parsed;
   try {
-    parsed = JSON.parse(fs4.readFileSync(configPath, "utf8"));
+    parsed = JSON.parse(fs6.readFileSync(configPath, "utf8"));
     try {
-      fs4.chmodSync(configPath, 384);
+      fs6.chmodSync(configPath, 384);
     } catch {
     }
   } catch (e) {
@@ -1344,7 +1438,7 @@ function system() {
       s += `
 
 # ${f}
-` + fs5.readFileSync(f, "utf8").slice(0, 8e3);
+` + fs7.readFileSync(f, "utf8").slice(0, 8e3);
       break;
     } catch {
     }
@@ -1389,10 +1483,13 @@ async function runSubagent(args, signal) {
     state.subagentDepth = parentDepth;
   }
 }
+var REQUEST_MARK = "\n\n[Current request, verbatim]\n";
 async function compact(signal) {
   const m = state.session.messages;
   const users = m.map((x, i) => x.role === "user" ? i : -1).filter((i) => i >= 0);
-  const cut = users.length >= 3 ? users[users.length - 2] : users[users.length - 1];
+  let cut = users.length >= 3 ? users[users.length - 2] : users[users.length - 1];
+  const steps = m.map((x, i) => x.tool_calls ? i : -1).filter((i) => i > (cut || 0));
+  if (steps.length > 2) cut = steps[steps.length - 2];
   if (cut == null || cut <= 0) return false;
   const transcript = m.slice(0, cut).map((x) => `[${x.role}] ` + (typeof x.content === "string" ? x.content : "") + (x.tool_calls ? " tool_calls: " + x.tool_calls.map((t) => t.function.name + " " + t.function.arguments).join("; ") : "")).join("\n").slice(-6e4);
   let summary = "";
@@ -1405,9 +1502,35 @@ async function compact(signal) {
     if (d && d.content) summary += d.content;
   });
   if (!summary.trim()) return false;
-  state.session.messages = [{ role: "user", content: "[Summary of earlier conversation]\n" + summary.trim() }, { role: "assistant", content: "Got it. Continuing." }, ...m.slice(cut)];
+  const head = { role: "user", content: "[Summary of earlier conversation]\n" + summary.trim() };
+  const tail = m.slice(cut);
+  if (tail[0].role === "user") state.session.messages = [head, { role: "assistant", content: "Got it. Continuing." }, ...tail];
+  else {
+    const asked = m.slice(0, cut).filter((x) => x.role === "user").pop();
+    if (asked) {
+      const text = String(asked.content), at = text.indexOf(REQUEST_MARK);
+      head.content += REQUEST_MARK + (at >= 0 ? text.slice(at + REQUEST_MARK.length) : text.slice(0, 4e3));
+    }
+    state.session.messages = [head, ...tail];
+  }
   state.lastCtx = 0;
   return true;
+}
+function approvalPreview(name, a, label) {
+  const lines = (value, mark) => {
+    const all = String(value == null ? "" : value).split("\n");
+    const shown = all.slice(0, 12).map((l) => mark + l);
+    if (all.length > 12) shown.push(`${mark}... +${all.length - 12} more lines`);
+    return shown.join("\n");
+  };
+  let text = "";
+  if (name === "bash") text = String(a.command || "") === label ? "" : String(a.command || "");
+  else if (name === "write") text = lines(a.content, "+ ");
+  else if (name === "edit") text = lines(a.old_string, "- ") + "\n" + lines(a.new_string, "+ ") + (a.replace_all ? "\n(all matches)" : "");
+  else if (name === "subagent") text = String(a.task || "");
+  else if (name.startsWith("mcp_")) text = JSON.stringify(a, null, 2);
+  else if (toolLabel(name, a) !== label) text = toolLabel(name, a);
+  return safeTerminal(cap(text, 3e3));
 }
 async function runTurn(signal) {
   const t0 = Date.now();
@@ -1426,7 +1549,7 @@ async function runTurn(signal) {
       }
       spinStop();
     }
-    let text = "", pending = "", usage = null, shown = false;
+    let text = "", pending = "", usage = null, shown = false, cutOff = false;
     const calls = [];
     const t1 = Date.now();
     const agent = state.session.agent || "build";
@@ -1448,7 +1571,9 @@ async function runTurn(signal) {
         await chatStream(body, signal, (j) => {
           if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
           if (j.usage) usage = j.usage;
-          const d = j.choices && j.choices[0] && j.choices[0].delta;
+          const choice = j.choices && j.choices[0];
+          if (choice && choice.finish_reason === "length") cutOff = true;
+          const d = choice && choice.delta;
           if (!d) return;
           if (d.content) {
             first();
@@ -1471,7 +1596,7 @@ async function runTurn(signal) {
         break;
       } catch (e) {
         spinStop();
-        const transient = /^HTTP (429|5)|^timeout$|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|stream closed prematurely/.test(e.message);
+        const transient = /^HTTP (429|5)|^timeout$|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|stream closed prematurely|empty response/.test(e.message);
         if (attempt < 2 && !shown && transient) {
           calls.length = 0;
           usage = null;
@@ -1489,8 +1614,14 @@ async function runTurn(signal) {
       state.session.messages.push({ role: "assistant", content: text });
       const dur = (Date.now() - t0) / 1e3, sec = Math.max(0.1, (Date.now() - t1) / 1e3);
       const toks = usage && usage.completion_tokens ? usage.completion_tokens : Math.round(text.length / 4);
+      if (cutOff) out(`
+ ${amber("reply cut off at the output limit")} ${dim('\xB7 say "continue"')}
+`);
+      else if (!text.trim()) out(`
+ ${amber("model returned an empty reply")}
+`);
       out(`
- ${purple("Build")} ${dim(`\xB7 ${shortModel()} \xB7 ${dur.toFixed(1)}s \xB7 ${Math.round(toks / sec)} tok/s`)}
+ ${purple(agent[0].toUpperCase() + agent.slice(1))} ${dim(`\xB7 ${shortModel()} \xB7 ${dur.toFixed(1)}s \xB7 ${Math.round(toks / sec)} tok/s`)}
 `);
       return;
     }
@@ -1508,16 +1639,23 @@ async function runTurn(signal) {
       out(` ${dim("\u25B8")} ${amber(safeTerminal(c.name))} ${dim(label)}
 `);
       let r;
+      const grant = `${state.session.id}:${c.name}`;
       if (!parsed) r = { ok: false, text: "Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)" };
       else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
       else {
-        const decision = toolPermission(c.name, a);
+        const decision = toolPermission(c.name, a, state.grants.has(grant) ? "auto" : cfg.permission);
         if (decision === "deny") r = { ok: false, text: `Permission denied by policy for ${c.name}` };
         else if (decision === "ask") {
           if (!state.rl) r = { ok: false, text: "Permission requires interactive approval; configure an allow rule or run interactively" };
           else {
-            const ans = (await ask(` ${amber("allow")} ${amber(c.name)} ${dim("[Y/n]")} `, signal)).trim().toLowerCase();
-            if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+            const preview = approvalPreview(c.name, a, label);
+            if (preview) preview.split("\n").forEach((l) => process.stdout.write(`   ${l}
+`));
+            const typed = (await ask(` ${amber("allow")} ${amber(c.name)} ${dim("[Y/n/a=always]")} `, signal)).trim();
+            const ans = typed.toLowerCase();
+            if (ans === "a" || ans === "always") state.grants.add(grant);
+            else if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+            else if (ans && ans !== "y" && ans !== "yes") r = { ok: false, text: `User denied permission and said: ${typed}` };
           }
         }
       }
@@ -1552,6 +1690,7 @@ async function runTurn(signal) {
       }
       msgs.push({ role: "tool", tool_call_id: id, content: r.text || "(no output)" });
     }
+    if (!state.subagentDepth) saveSession();
     if (signal && signal.aborted) throw new Error("aborted");
   }
   out(`
@@ -1560,8 +1699,8 @@ async function runTurn(signal) {
 }
 
 // src/worktree.mjs
-import fs6 from "node:fs";
-import path5 from "node:path";
+import fs8 from "node:fs";
+import path6 from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 function git(args, cwd = process.cwd()) {
   try {
@@ -1590,9 +1729,9 @@ function listWorktrees(cwd = process.cwd()) {
 function createWorktree(name, cwd = process.cwd()) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/.test(name)) throw new Error("name must be 1\u201340 letters, digits, dots, dashes, or underscores");
   const root = git(["rev-parse", "--show-toplevel"], cwd);
-  const parent = path5.dirname(root);
-  const destination = path5.join(parent, `${path5.basename(root)}-ish-${name}`);
-  if (fs6.existsSync(destination)) throw new Error(`destination already exists: ${destination}`);
+  const parent = path6.dirname(root);
+  const destination = path6.join(parent, `${path6.basename(root)}-ish-${name}`);
+  if (fs8.existsSync(destination)) throw new Error(`destination already exists: ${destination}`);
   const branch = `ishcode/${name}`;
   const exists = spawnSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: root, stdio: "ignore" }).status === 0;
   const args = exists ? ["worktree", "add", destination, branch] : ["worktree", "add", "-b", branch, destination, "HEAD"];
@@ -1602,18 +1741,18 @@ function createWorktree(name, cwd = process.cwd()) {
 function removeWorktree(target, cwd = process.cwd()) {
   const root = git(["rev-parse", "--show-toplevel"], cwd);
   const entries = listWorktrees(root);
-  const mainPath = entries.length ? path5.resolve(entries[0].path) : path5.resolve(root);
-  const requested = path5.resolve(cwd, target);
-  const entry = entries.find((item) => path5.resolve(item.path) === requested);
+  const mainPath = entries.length ? path6.resolve(entries[0].path) : path6.resolve(root);
+  const requested = path6.resolve(cwd, target);
+  const entry = entries.find((item) => path6.resolve(item.path) === requested);
   if (!entry) throw new Error("path is not a registered Git worktree");
-  if (path5.resolve(entry.path) === mainPath) throw new Error("refusing to remove the main checkout");
-  if (!fs6.existsSync(entry.path)) throw new Error("worktree directory does not exist");
+  if (path6.resolve(entry.path) === mainPath) throw new Error("refusing to remove the main checkout");
+  if (!fs8.existsSync(entry.path)) throw new Error("worktree directory does not exist");
   git(["worktree", "remove", entry.path], root);
   return entry;
 }
 function isWorktree(pathname, cwd = process.cwd()) {
-  const requested = path5.resolve(cwd, pathname);
-  return listWorktrees(cwd).some((item) => path5.resolve(item.path) === requested);
+  const requested = path6.resolve(cwd, pathname);
+  return listWorktrees(cwd).some((item) => path6.resolve(item.path) === requested);
 }
 
 // src/main.mjs
@@ -1627,7 +1766,7 @@ function initTabs() {
 function activateSession(session) {
   if (!["build", "plan", "explore"].includes(session.agent)) session.agent = "build";
   try {
-    if (session.cwd && fs7.statSync(session.cwd).isDirectory()) process.chdir(session.cwd);
+    if (session.cwd && fs9.statSync(session.cwd).isDirectory()) process.chdir(session.cwd);
   } catch {
   }
 }
@@ -1667,7 +1806,7 @@ var HELP = [
   ["/tabs", "list open session tabs"],
   ["/tab <new|next|prev|n|close>", "manage session tabs"],
   ["/provider <auto|openai|anthropic>", "switch API provider"],
-  ["/model <id>", "set model"],
+  ["/model <id|n|part>", "set model"],
   ["/models [filter|free]", "list available models"],
   ["/key <key>", "set API key for active provider"],
   ["/effort low|medium|high|off", "reasoning effort"],
@@ -1749,7 +1888,7 @@ async function runPalette() {
   }
   return entry[0];
 }
-async function command(line) {
+async function command(line, signal) {
   const [cmd, ...rest] = line.slice(1).split(/\s+/);
   const arg = rest.join(" ").trim();
   const say = (s) => out(" " + s + "\n");
@@ -1759,7 +1898,7 @@ async function command(line) {
       say(red("unknown command") + dim(" (try /help or /menu)"));
       return;
     }
-    await h(arg, say);
+    await h(arg, say, signal);
   } catch (e) {
     spinStop();
     say(red("x " + safeTerminal(e.message)));
@@ -1839,7 +1978,7 @@ var openWorktreeTab = (target) => {
   state.session = session;
   state.lastCtx = 0;
 };
-var cmdWorktree = async (arg, say) => {
+var cmdWorktree = async (arg, say, signal) => {
   const [sub = "list", ...parts] = arg.trim().split(/\s+/);
   const value = parts.join(" ").trim();
   if (sub === "list") {
@@ -1858,7 +1997,7 @@ var cmdWorktree = async (arg, say) => {
       say(red("usage: /worktree open <path>"));
       return;
     }
-    const target = path6.resolve(process.cwd(), value);
+    const target = path7.resolve(process.cwd(), value);
     if (!isWorktree(target)) {
       say(red("not a registered Git worktree"));
       return;
@@ -1871,17 +2010,17 @@ var cmdWorktree = async (arg, say) => {
       return;
     }
     const entries = listWorktrees();
-    const targetPath = path6.resolve(process.cwd(), value);
-    const entry = entries.find((item) => path6.resolve(item.path) === targetPath || item.branch === value);
+    const targetPath = path7.resolve(process.cwd(), value);
+    const entry = entries.find((item) => path7.resolve(item.path) === targetPath || item.branch === value);
     if (!entry) {
       say(red("worktree not found"));
       return;
     }
-    if (path6.resolve(process.cwd()) === path6.resolve(entry.path)) {
+    if (path7.resolve(process.cwd()) === path7.resolve(entry.path)) {
       say(red("switch to another worktree before removing the active one"));
       return;
     }
-    const answer = (await ask(` ${amber("remove worktree")} ${dim(entry.path)} ${dim("[y/N]")} `)).trim().toLowerCase();
+    const answer = (await ask(` ${amber("remove worktree")} ${dim(entry.path)} ${dim("[y/N]")} `, signal)).trim().toLowerCase();
     if (answer !== "y" && answer !== "yes") {
       say(dim("cancelled"));
       return;
@@ -1898,7 +2037,7 @@ var cmdExport = (arg, say) => {
     destination = destination.slice(match[0].length).trim();
   } else if (/\.json$/i.test(destination)) format = "json";
   const file = exportSession(state.session, format, destination || void 0);
-  say(`exported ${format} to ${safeTerminal(path6.relative(process.cwd(), file) || file)}`);
+  say(`exported ${format} to ${safeTerminal(path7.relative(process.cwd(), file) || file)}`);
 };
 var cmdClear = () => {
   if (process.stdout.isTTY) out("\x1B[2J\x1B[H");
@@ -1959,9 +2098,29 @@ var cmdProvider = async (arg, say) => {
   }
   say(`provider: ${green(cfg.provider)} ${dim("(active: " + (isAnthropic() ? "anthropic" : "openai") + ")")}`);
 };
+var listModels = (ids, say, context = {}) => {
+  state.modelList = ids.slice(0, 15);
+  state.modelList.forEach((id, i) => say(`${amber(String(i + 1).padStart(2))} ${green(safeTerminal(id))}${context[id] ? " " + dim(fmtK(context[id])) : ""}`));
+  if (ids.length > 15) say(dim(`+${ids.length - 15} more; add a longer filter`));
+  if (ids.length) say(dim("pick with /model <n>"));
+};
 var cmdModel = async (arg, say) => {
   if (arg) {
-    persist("model", arg);
+    let ids = [];
+    try {
+      ids = (await getModels()).map((m) => m.id);
+    } catch {
+    }
+    const picked = resolveModel(arg, ids, state.modelList);
+    if (picked.matches) {
+      if (!picked.matches.length) say(red("no such number; run /models first"));
+      else {
+        say(dim("several models match:"));
+        listModels(picked.matches, say);
+      }
+      return;
+    }
+    persist("model", picked.model);
     await refreshCtx();
   }
   say(`model: ${green(cfg.model)}${state.ctxMax ? dim(" \xB7 ctx " + fmtK(state.ctxMax)) : ""}`);
@@ -1969,9 +2128,9 @@ var cmdModel = async (arg, say) => {
 var cmdModels = async (arg, say) => {
   const all = await getModels();
   const f = arg.toLowerCase();
-  const list = all.filter((m) => f === "free" ? m.id.endsWith(":free") : m.id.toLowerCase().includes(f)).slice(0, 15);
+  const list = all.filter((m) => f === "free" ? m.id.endsWith(":free") : m.id.toLowerCase().includes(f));
   if (!list.length) say(dim("no match"));
-  list.forEach((m) => say(`${green(m.id)} ${dim(fmtK(m.context_length || 0))}`));
+  listModels(list.map((m) => m.id), say, Object.fromEntries(list.map((m) => [m.id, m.context_length])));
 };
 var cmdKey = (arg, say) => {
   const kName = isAnthropic() ? "anthropicKey" : "apiKey";
@@ -1992,11 +2151,12 @@ var cmdEffort = (arg, say) => {
 };
 var cmdPerm = (arg, say) => {
   persist("permission", cfg.permission === "auto" ? "ask" : "auto");
+  state.grants.clear();
   say(`permissions: ${amber(cfg.permission)}`);
 };
-var cmdCompact = async (arg, say) => {
+var cmdCompact = async (arg, say, signal) => {
   spinStart("compacting");
-  const ok = await compact(new AbortController().signal);
+  const ok = await compact(signal);
   spinStop();
   say(ok ? green("context compacted") : dim("nothing to compact"));
 };
@@ -2064,9 +2224,10 @@ async function main() {
   const rawArgs = process.argv.slice(2);
   if (rawArgs[0] === "-h" || rawArgs[0] === "--help") {
     out(`ishcode ${VERSION}
-usage: ishcode [--model ID] [--agent ROLE] [--no-color]                 interactive
+usage: ishcode [-c] [--model ID] [--agent ROLE] [--no-color]                 interactive
        ishcode [--yes] [--model ID] [--agent ROLE] [--no-color] "prompt" one-shot
 
+-c, --continue resume the last session from this directory
 --yes         allow bash/write/edit tools in one-shot mode (default: denied)
 --model ID    use a model for this run (default: ${cfg.model})
 --agent ROLE  use build, plan, or explore for this run
@@ -2082,9 +2243,13 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
 `);
     return;
   }
-  let oneShotYes = false, promptArgs = [], parsingOptions = true, initialAgent = "";
+  let resume = false, oneShotYes = false, promptArgs = [], parsingOptions = true, initialAgent = "";
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
+    if (parsingOptions && (a === "-c" || a === "--continue")) {
+      resume = true;
+      continue;
+    }
     if (parsingOptions && a === "--yes") {
       oneShotYes = true;
       continue;
@@ -2120,6 +2285,17 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     parsingOptions = false;
     promptArgs.push(a);
   }
+  if (resume) {
+    const last = listSessions(100).find((s) => s.cwd === process.cwd());
+    if (last) {
+      state.session = last;
+      state.tabs = [last];
+      activateSession(last);
+    }
+    out(last ? ` ${dim("resumed")} ${green(safeTerminal(last.title || last.id))} ${dim(`(${last.messages.length} messages)`)}
+` : ` ${dim("no saved session for this directory")}
+`);
+  }
   if (initialAgent) state.session.agent = initialAgent;
   if (oneShotYes && !promptArgs.length) {
     out("--yes is only valid with a one-shot prompt\n");
@@ -2133,7 +2309,8 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
       process.exit(1);
     }
     state.session.messages.push({ role: "user", content: promptArgs.join(" ") });
-    state.session.title = promptArgs.join(" ").slice(0, 60);
+    state.session.title = state.session.title || promptArgs.join(" ").slice(0, 60);
+    saveSession();
     try {
       await runTurn(new AbortController().signal);
     } catch (e) {
@@ -2148,10 +2325,10 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
   }
   let hist = [];
   try {
-    hist = fs7.readFileSync(HIST_FILE, "utf8").split("\n").filter(Boolean).slice(-200).reverse();
+    hist = fs9.readFileSync(HIST_FILE, "utf8").split("\n").filter(Boolean).slice(-200).reverse();
   } catch {
   }
-  state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist });
+  state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist, completer: (line) => completeLine(line, Object.keys(COMMANDS)) });
   const rl = state.rl;
   out(`
  ${purple(bold("ishcode"))} ${dim(VERSION + " \xB7 " + cfg.model + " \xB7 " + process.cwd().replace(HOME, "~"))}
@@ -2229,8 +2406,8 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     }
     if (!/^\/key(\s|$)/.test(line)) {
       try {
-        fs7.mkdirSync(path6.dirname(HIST_FILE), { recursive: true });
-        fs7.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
+        fs9.mkdirSync(path7.dirname(HIST_FILE), { recursive: true });
+        fs9.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
       } catch {
       }
     }
@@ -2268,7 +2445,10 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
       showPrompt();
       return;
     } else if (line[0] === "/") {
-      await command(line);
+      busy = true;
+      ac = new AbortController();
+      await command(line, ac.signal);
+      busy = false;
       showPrompt();
       return;
     } else if (line[0] === "!") {
@@ -2278,7 +2458,9 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
       spinStart("running");
       const r = await run("sh", ["-c", line.slice(1)], ac.signal, 60);
       spinStop();
-      r.text.split("\n").forEach((l) => out(" " + dim(l) + "\n"));
+      safeTerminal(r.text).split("\n").forEach((l) => out(" " + dim(l) + "\n"));
+      if (r.code) out(` ${red("exit " + r.code)}
+`);
       busy = false;
       showPrompt();
       return;
@@ -2297,6 +2479,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     ac = new AbortController();
     state.session.messages.push({ role: "user", content: m.text });
     if (!state.session.title) state.session.title = line.slice(0, 60);
+    saveSession();
     try {
       await runTurn(ac.signal);
     } catch (e) {

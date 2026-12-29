@@ -12,7 +12,8 @@ export const fmtK = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n));
 // Strip terminal control sequences from untrusted model, tool, and user text.
 // Keep newlines and tabs so formatted output remains readable.
 export function safeTerminal(text) {
-  return String(text).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+  // A lone CR would let text overwrite what is already on screen.
+  return String(text).replace(/\r\n?/g, '\n').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
 }
 
 export function panel(text) {

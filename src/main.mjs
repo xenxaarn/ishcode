@@ -1,9 +1,11 @@
+import './polyfill.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { cfg, persist, state, VERSION, HOME, HIST_FILE, MCP_FILE, isAnthropic, activeKey, shortModel } from './config.mjs';
 import { out, cols, purple, green, amber, dim, red, bold, fmtK, panel, safeTerminal, spinStart, spinStop } from './term.mjs';
-import { getModels, ctxLenFor } from './api.mjs';
+import { getModels, ctxLenFor, resolveModel } from './api.mjs';
+import { completeLine } from './complete.mjs';
 import { newSession, saveSession, listSessions, exportSession } from './session.mjs';
 import { runTurn, compact, ask } from './agent.mjs';
 import { run, undo, expandMentions } from './tools.mjs';
@@ -59,7 +61,7 @@ const HELP = [
   ['/tabs', 'list open session tabs'],
   ['/tab <new|next|prev|n|close>', 'manage session tabs'],
   ['/provider <auto|openai|anthropic>', 'switch API provider'],
-  ['/model <id>', 'set model'],
+  ['/model <id|n|part>', 'set model'],
   ['/models [filter|free]', 'list available models'],
   ['/key <key>', 'set API key for active provider'],
   ['/effort low|medium|high|off', 'reasoning effort'],
@@ -129,13 +131,13 @@ async function runPalette() {
   return entry[0];
 }
 
-async function command(line) {
+async function command(line, signal) {
   const [cmd, ...rest] = line.slice(1).split(/\s+/); const arg = rest.join(' ').trim();
   const say = s => out(' ' + s + '\n');
   try {
     const h = Object.prototype.hasOwnProperty.call(COMMANDS, cmd) ? COMMANDS[cmd] : null;
     if (!h) { say(red('unknown command') + dim(' (try /help or /menu)')); return; }
-    await h(arg, say);
+    await h(arg, say, signal);
   } catch (e) { spinStop(); say(red('x ' + safeTerminal(e.message))); }
 }
 
@@ -192,7 +194,7 @@ const openWorktreeTab = target => {
   state.session = session;
   state.lastCtx = 0;
 };
-const cmdWorktree = async (arg, say) => {
+const cmdWorktree = async (arg, say, signal) => {
   const [sub = 'list', ...parts] = arg.trim().split(/\s+/);
   const value = parts.join(' ').trim();
   if (sub === 'list') {
@@ -216,7 +218,7 @@ const cmdWorktree = async (arg, say) => {
     const entry = entries.find(item => path.resolve(item.path) === targetPath || item.branch === value);
     if (!entry) { say(red('worktree not found')); return; }
     if (path.resolve(process.cwd()) === path.resolve(entry.path)) { say(red('switch to another worktree before removing the active one')); return; }
-    const answer = (await ask(` ${amber('remove worktree')} ${dim(entry.path)} ${dim('[y/N]')} `)).trim().toLowerCase();
+    const answer = (await ask(` ${amber('remove worktree')} ${dim(entry.path)} ${dim('[y/N]')} `, signal)).trim().toLowerCase();
     if (answer !== 'y' && answer !== 'yes') { say(dim('cancelled')); return; }
     removeWorktree(entry.path);
     say(`removed ${dim(entry.path)}`);
@@ -278,11 +280,31 @@ const cmdProvider = async (arg, say) => {
   else if (arg) { say(red('usage: /provider auto|openai|anthropic')); return; }
   say(`provider: ${green(cfg.provider)} ${dim('(active: ' + (isAnthropic() ? 'anthropic' : 'openai') + ')')}`);
 };
-const cmdModel = async (arg, say) => { if (arg) { persist('model', arg); await refreshCtx(); } say(`model: ${green(cfg.model)}${state.ctxMax ? dim(' · ctx ' + fmtK(state.ctxMax)) : ''}`); };
+const listModels = (ids, say, context = {}) => {
+  state.modelList = ids.slice(0, 15);
+  state.modelList.forEach((id, i) => say(`${amber(String(i + 1).padStart(2))} ${green(safeTerminal(id))}${context[id] ? ' ' + dim(fmtK(context[id])) : ''}`));
+  if (ids.length > 15) say(dim(`+${ids.length - 15} more; add a longer filter`));
+  if (ids.length) say(dim('pick with /model <n>'));
+};
+const cmdModel = async (arg, say) => {
+  if (arg) {
+    let ids = [];
+    try { ids = (await getModels()).map(m => m.id); } catch {} // offline or custom endpoint: take the id as typed
+    const picked = resolveModel(arg, ids, state.modelList);
+    if (picked.matches) {
+      if (!picked.matches.length) say(red('no such number; run /models first'));
+      else { say(dim('several models match:')); listModels(picked.matches, say); }
+      return;
+    }
+    persist('model', picked.model); await refreshCtx();
+  }
+  say(`model: ${green(cfg.model)}${state.ctxMax ? dim(' · ctx ' + fmtK(state.ctxMax)) : ''}`);
+};
 const cmdModels = async (arg, say) => {
   const all = await getModels(); const f = arg.toLowerCase();
-  const list = all.filter(m => (f === 'free' ? m.id.endsWith(':free') : m.id.toLowerCase().includes(f))).slice(0, 15);
-  if (!list.length) say(dim('no match')); list.forEach(m => say(`${green(m.id)} ${dim(fmtK(m.context_length || 0))}`));
+  const list = all.filter(m => (f === 'free' ? m.id.endsWith(':free') : m.id.toLowerCase().includes(f)));
+  if (!list.length) say(dim('no match'));
+  listModels(list.map(m => m.id), say, Object.fromEntries(list.map(m => [m.id, m.context_length])));
 };
 const cmdKey = (arg, say) => {
   const kName = isAnthropic() ? 'anthropicKey' : 'apiKey';
@@ -296,8 +318,8 @@ const cmdEffort = (arg, say) => {
   else if (arg) { say(red('usage: /effort low|medium|high|off')); return; }
   say(`effort: ${cfg.effort || 'default'}`);
 };
-const cmdPerm = (arg, say) => { persist('permission', cfg.permission === 'auto' ? 'ask' : 'auto'); say(`permissions: ${amber(cfg.permission)}`); };
-const cmdCompact = async (arg, say) => { spinStart('compacting'); const ok = await compact(new AbortController().signal); spinStop(); say(ok ? green('context compacted') : dim('nothing to compact')); };
+const cmdPerm = (arg, say) => { persist('permission', cfg.permission === 'auto' ? 'ask' : 'auto'); state.grants.clear(); say(`permissions: ${amber(cfg.permission)}`); };
+const cmdCompact = async (arg, say, signal) => { spinStart('compacting'); const ok = await compact(signal); spinStop(); say(ok ? green('context compacted') : dim('nothing to compact')); };
 const cmdUndo = (arg, say) => { const r = undo(); say(r ? green('reverted ') + r : dim('nothing to undo')); };
 const cmdNew = (arg, say) => { saveSession(); state.session = newSession(); state.tabs[state.activeTab] = state.session; state.lastCtx = 0; say(dim('new session')); };
 const cmdResume = (arg, say) => {
@@ -337,11 +359,12 @@ const COMMANDS = {
 
 async function main() {
   const rawArgs = process.argv.slice(2);
-  if (rawArgs[0] === '-h' || rawArgs[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode [--model ID] [--agent ROLE] [--no-color]                 interactive\n       ishcode [--yes] [--model ID] [--agent ROLE] [--no-color] "prompt" one-shot\n\n--yes         allow bash/write/edit tools in one-shot mode (default: denied)\n--model ID    use a model for this run (default: ${cfg.model})\n--agent ROLE  use build, plan, or explore for this run\n--no-color    disable ANSI colors (also supported via NO_COLOR)\n--version     print version\n\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
+  if (rawArgs[0] === '-h' || rawArgs[0] === '--help') { out(`ishcode ${VERSION}\nusage: ishcode [-c] [--model ID] [--agent ROLE] [--no-color]                 interactive\n       ishcode [--yes] [--model ID] [--agent ROLE] [--no-color] "prompt" one-shot\n\n-c, --continue resume the last session from this directory\n--yes         allow bash/write/edit tools in one-shot mode (default: denied)\n--model ID    use a model for this run (default: ${cfg.model})\n--agent ROLE  use build, plan, or explore for this run\n--no-color    disable ANSI colors (also supported via NO_COLOR)\n--version     print version\n\nenv: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER\n`); return; }
   if (rawArgs[0] === '--version' || rawArgs[0] === '-v') { out(`ishcode ${VERSION}\n`); return; }
-  let oneShotYes = false, promptArgs = [], parsingOptions = true, initialAgent = '';
+  let resume = false, oneShotYes = false, promptArgs = [], parsingOptions = true, initialAgent = '';
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
+    if (parsingOptions && (a === '-c' || a === '--continue')) { resume = true; continue; }
     if (parsingOptions && a === '--yes') { oneShotYes = true; continue; }
     if (parsingOptions && a === '--agent') {
       if (!['build', 'plan', 'explore'].includes((rawArgs[i + 1] || '').toLowerCase())) { out('usage: --agent build|plan|explore\n'); process.exitCode = 2; return; }
@@ -356,17 +379,23 @@ async function main() {
     parsingOptions = false;
     promptArgs.push(a);
   }
+  if (resume) {
+    const last = listSessions(100).find(s => s.cwd === process.cwd());
+    if (last) { state.session = last; state.tabs = [last]; activateSession(last); }
+    out(last ? ` ${dim('resumed')} ${green(safeTerminal(last.title || last.id))} ${dim(`(${last.messages.length} messages)`)}\n` : ` ${dim('no saved session for this directory')}\n`);
+  }
   if (initialAgent) state.session.agent = initialAgent;
   if (oneShotYes && !promptArgs.length) { out('--yes is only valid with a one-shot prompt\n'); process.exitCode = 2; return; }
   if (promptArgs.length) {
     cfg.permission = oneShotYes ? 'auto' : 'ask'; // a saved /perm auto must not apply without --yes
     if (!activeKey()) { out('no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n'); process.exit(1); }
-    state.session.messages.push({ role: 'user', content: promptArgs.join(' ') }); state.session.title = promptArgs.join(' ').slice(0, 60);
+    state.session.messages.push({ role: 'user', content: promptArgs.join(' ') }); state.session.title = state.session.title || promptArgs.join(' ').slice(0, 60);
+    saveSession();
     try { await runTurn(new AbortController().signal); } catch (e) { spinStop(); out(`\n ${red('x ' + safeTerminal(e.message))}\n`); process.exitCode = 1; }
     saveSession(); return;
   }
   let hist = []; try { hist = fs.readFileSync(HIST_FILE, 'utf8').split('\n').filter(Boolean).slice(-200).reverse(); } catch {}
-  state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist });
+  state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist, completer: line => completeLine(line, Object.keys(COMMANDS)) });
   const rl = state.rl;
   out(`\n ${purple(bold('ishcode'))} ${dim(VERSION + ' · ' + cfg.model + ' · ' + process.cwd().replace(HOME, '~'))}\n ${dim('/menu palette · /help commands · ctrl+c to interrupt')}\n`);
   if (!activeKey()) {
@@ -412,17 +441,24 @@ async function main() {
       catch (e) { spinStop(); out(e.message === 'aborted' ? `\n ${dim('interrupted')}\n` : `\n ${red('x ' + safeTerminal(e.message))}\n`); }
       busy = false; saveSession(); showPrompt(); return;
     }
-    else if (line[0] === '/') { await command(line); showPrompt(); return; }
+    else if (line[0] === '/') {
+      busy = true; ac = new AbortController();
+      await command(line, ac.signal);
+      busy = false; showPrompt(); return;
+    }
     else if (line[0] === '!') {
       panel(line); busy = true; ac = new AbortController();
       spinStart('running'); const r = await run('sh', ['-c', line.slice(1)], ac.signal, 60); spinStop();
-      r.text.split('\n').forEach(l => out(' ' + dim(l) + '\n')); busy = false; showPrompt(); return;
+      safeTerminal(r.text).split('\n').forEach(l => out(' ' + dim(l) + '\n'));
+      if (r.code) out(` ${red('exit ' + r.code)}\n`);
+      busy = false; showPrompt(); return;
     }
     if (!activeKey()) { out(` ${red('no API key')} ${dim('use /key <key>')}\n`); showPrompt(); return; }
     panel(line);
     const m = expandMentions(send); m.attached.forEach(x => out(` ${dim('+ ' + x)}\n`));
     busy = true; ac = new AbortController();
     state.session.messages.push({ role: 'user', content: m.text }); if (!state.session.title) state.session.title = line.slice(0, 60);
+    saveSession();
     try { await runTurn(ac.signal); }
     catch (e) { spinStop(); out(e.message === 'aborted' ? `\n ${dim('interrupted')}\n` : `\n ${red('x ' + safeTerminal(e.message))}\n`); }
     busy = false; saveSession(); showPrompt();

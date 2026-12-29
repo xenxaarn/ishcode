@@ -2,6 +2,8 @@
 
 Notable changes are listed here. Versions are in descending order.
 
+- **0.17.0**: phone ergonomics — `-c`/`--continue` resumes the last session of the current directory; Tab completes `/commands` and `@paths`; `/model` accepts a number from `/models` or part of an id; `a` at the approval prompt allows that tool for the session.
+- **0.16.0**: fixes — approval prompts show the full command or change; `grep` and symlinks no longer get around read rules; deny rules see inside `$(...)` and subshells; anything but yes at a prompt now denies; auto-compaction works inside one long turn; `/compact` can be interrupted; sessions are saved after every step; truncated reads, cut-off and empty replies are reported; runs on Node 14 without `-r polyfill.cjs`; Anthropic model list comes from the API.
 - **0.15.1**: fixes — interrupted turns no longer break the session; permission rules now cover multi-line/chained commands and path aliases; one-shot without `--yes` ignores a saved auto mode; `edit` without `new_string` no longer corrupts files; `/undo` no longer reverts the wrong file after a large edit; background commands no longer hang `bash`; transient network errors are retried.
 - **0.15.0**: Plan and Explore roles with read-only tool catalogs; Build can delegate focused investigations to a fresh-context, read-only subagent.
 - **0.14.0**: optional local stdio MCP client with tool discovery/calls, safe child-process environment filtering, and explicit permission checks.

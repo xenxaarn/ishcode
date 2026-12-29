@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { cfg, HOME } from './config.mjs';
 
@@ -51,6 +52,9 @@ function shellPermission(command, fallback) {
   const exact = rules.some(r => r && r.effect === 'allow' && r.resource === command);
   const whole = matchRules('shell', [command]);
   if (whole === 'deny') return 'deny';
+  // Deny rules also look inside $(...), backticks, subshells and groups.
+  const inner = command.split(/\n|;|&|\||`|\(|\)|\{|\}/).map(p => p.replace(/\$$/, '').trim()).filter(Boolean);
+  if (inner.some(part => matchRules('shell', [part]) === 'deny')) return 'deny';
   const plain = command.replace(/\d*>&\d+/g, '').replace(/\d*>\s*\/dev\/null/g, '');
   const parts = plain.split(/\n|;|&&|\|\||\||&/).map(p => p.trim()).filter(Boolean);
   if (parts.length < 2 && !/[`>]|\$\(|<\(/.test(plain)) return whole || fallback;
@@ -65,18 +69,33 @@ function shellPermission(command, fallback) {
   return worst;
 }
 
+// Resolve symlinks, including for paths that do not exist yet.
+function realResolve(target) {
+  let head = target; const tail = [];
+  for (;;) {
+    try { return path.join(fs.realpathSync(head), ...tail); } catch {}
+    const up = path.dirname(head);
+    if (up === head) return target;
+    tail.unshift(path.basename(head)); head = up;
+  }
+}
+
 function pathPermission(action, raw, fallback) {
   if (!raw) return permissionFor(action, raw, fallback);
   const abs = path.resolve(process.cwd(), raw.replace(/^~(?=$|\/)/, HOME));
-  const real = [path.relative(process.cwd(), abs) || '.', abs];
-  return matchRules(action, [raw, ...real], real) || fallback;
+  const rel = path.relative(process.cwd(), abs) || '.';
+  const target = realResolve(abs);
+  const realRel = path.relative(realResolve(process.cwd()), target) || '.';
+  // Deny sees every alias; allow only sees where the path really leads.
+  const allowed = realRel === rel ? [rel, abs, target] : [realRel, target];
+  return matchRules(action, [raw, rel, abs, realRel, target], allowed) || fallback;
 }
 
-export function toolPermission(name, args = {}) {
+export function toolPermission(name, args = {}, mode = cfg.permission) {
   const spec = DEFAULTS[name];
   if (spec) {
     const sensitive = ['bash', 'write', 'edit', 'subagent'].includes(name);
-    const fallback = sensitive ? (cfg.permission === 'auto' ? 'allow' : 'ask') : 'allow';
+    const fallback = sensitive ? (mode === 'auto' ? 'allow' : 'ask') : 'allow';
     const resource = String(spec.resource(args));
     if (name === 'bash') return shellPermission(resource, fallback);
     if (['read', 'write', 'edit'].includes(name)) return pathPermission(spec.action, resource, fallback);
@@ -84,7 +103,7 @@ export function toolPermission(name, args = {}) {
   }
   // MCP tools are explicitly named mcp_<server>_<tool>; the whole tool name is the rule action.
   if (name.startsWith('mcp_')) {
-    return permissionFor(name, '*', cfg.permission === 'auto' ? 'allow' : 'ask');
+    return permissionFor(name, '*', mode === 'auto' ? 'allow' : 'ask');
   }
   return 'deny';
 }
