@@ -11,10 +11,23 @@ export function completeLine(line, commands) {
   const dir = typed.slice(0, typed.lastIndexOf('/') + 1), base = typed.slice(dir.length);
   try {
     const root = path.resolve(process.cwd(), (dir || '.').replace(/^~(?=$|\/)/, HOME));
-    const hits = fs.readdirSync(root, { withFileTypes: true })
-      .filter(e => e.name.startsWith(base) && (base.startsWith('.') || !e.name.startsWith('.')))
-      .map(e => dir + e.name + (e.isDirectory() ? '/' : ''))
-      .sort();
-    return [hits, typed];
+    const hits = [];
+    if (fs.opendirSync) {
+      const d = fs.opendirSync(root);
+      try {
+        let e;
+        while (hits.length < 100 && (e = d.readSync())) {
+          if (!e.name.startsWith(base) || (!base.startsWith('.') && e.name.startsWith('.'))) continue;
+          hits.push(dir + e.name + (e.isDirectory() ? '/' : ''));
+        }
+      } finally { try { d.closeSync(); } catch {} }
+    } else {
+      for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+        if (hits.length >= 100) break;
+        if (!e.name.startsWith(base) || (!base.startsWith('.') && e.name.startsWith('.'))) continue;
+        hits.push(dir + e.name + (e.isDirectory() ? '/' : ''));
+      }
+    }
+    return [hits.sort(), typed];
   } catch { return [[], typed]; }
 }

@@ -2,6 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { cfg, isAnthropic, activeKey, VERSION } from './config.mjs';
 import { wire } from './http.mjs';
+import { LIMITS, boundText } from './memory.mjs';
 
 function anthropicEndpoint() {
   const base = (/anthropic\.com/i.test(cfg.baseURL) || (cfg.provider === 'anthropic' && cfg.baseURL && !/openrouter\.ai/i.test(cfg.baseURL))) ? cfg.baseURL.replace(/\/$/, '') : 'https://api.anthropic.com';
@@ -45,6 +46,47 @@ function toAnthropicBody(body) {
   return out;
 }
 
+// A single unbounded SSE line or an endless response stream can exhaust a small
+// heap on its own. Enforce both line and whole-buffer ceilings.
+function makeSseSink({ req, finish, isDone, onLine, limit = LIMITS.MAX_SSE_BUF }) {
+  let buf = '', head = '', sawData = false;
+  return {
+    sawData: () => sawData,
+    push(chunk) {
+      if (head.length < 300) head += chunk.slice(0, 300 - head.length);
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (line.length > LIMITS.MAX_SSE_LINE) {
+          req.destroy();
+          finish(new Error('API stream line too large'));
+          return;
+        }
+        if (line.trim().startsWith('data:')) sawData = true;
+        onLine(line);
+        if (isDone()) return;
+      }
+      if (buf.length > limit) {
+        req.destroy();
+        finish(new Error('API stream buffer too large'));
+      }
+    },
+    end() {
+      if (buf.trim() && buf.length <= LIMITS.MAX_SSE_LINE) onLine(buf);
+      return head.trim();
+    },
+  };
+}
+
+function readErrorBody(res, finish) {
+  let b = ''; res.setEncoding('utf8');
+  res.on('data', d => { if (b.length < LIMITS.MAX_ERROR_BODY) b += d.slice(0, LIMITS.MAX_ERROR_BODY - b.length); });
+  res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
+  res.on('error', err => finish(err));
+}
+
 function anthropicStream(body, signal, onChunk) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) { reject(new Error('aborted')); return; }
@@ -66,27 +108,21 @@ function anthropicStream(body, signal, onChunk) {
     const { finish, isDone } = wire(req, {
       signal,
       timeoutMs: 60000,
+      maxMs: 900000,
       settle: err => (err ? reject(err) : resolve()),
     });
     req.on('error', err => finish(err));
     req.on('response', res => {
-      if (res.statusCode >= 400) {
-        let b = ''; res.setEncoding('utf8');
-        res.on('data', d => (b += d));
-        res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
-        res.on('error', err => finish(err));
-        return;
-      }
-      let buf = '', toolIdx = -1, promptToks = 0, outToks = 0;
+      if (res.statusCode >= 400) { readErrorBody(res, finish); return; }
+      let toolIdx = -1, promptToks = 0, outToks = 0;
       const blockToToolIdx = new Map();
-      res.setEncoding('utf8');
       const handleLine = raw => {
         const line = raw.trim();
         if (!line.startsWith('data:')) return;
         const p = line.slice(5).trim();
         let ev; try { ev = JSON.parse(p); } catch { return; }
         try {
-          if (ev.type === 'error') throw new Error((ev.error && ev.error.message) || JSON.stringify(ev));
+          if (ev.type === 'error') throw new Error((ev.error && ev.error.message) || boundText(JSON.stringify(ev), 300));
           if (ev.type === 'message_start' && ev.message && ev.message.usage) {
             promptToks = ev.message.usage.input_tokens || 0;
           } else if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
@@ -109,18 +145,10 @@ function anthropicStream(body, signal, onChunk) {
           }
         } catch (e) { req.destroy(); finish(e); }
       };
-      res.on('data', d => {
-        buf += d; let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i); buf = buf.slice(i + 1);
-          handleLine(line);
-          if (isDone()) return;
-        }
-      });
-      res.on('end', () => {
-        if (buf.trim()) handleLine(buf);
-        finish();
-      });
+      const sink = makeSseSink({ req, finish, isDone, onLine: handleLine });
+      res.setEncoding('utf8');
+      res.on('data', d => sink.push(d));
+      res.on('end', () => { sink.end(); finish(); });
       res.on('error', err => finish(err));
       res.on('close', () => { if (!isDone()) finish(new Error('stream closed prematurely')); });
     });
@@ -141,39 +169,26 @@ function openaiStream(body, signal, onChunk) {
     const { finish, isDone } = wire(req, {
       signal,
       timeoutMs: 60000,
+      maxMs: 900000,
       settle: err => (err ? reject(err) : resolve()),
     });
     req.on('error', err => finish(err));
     req.on('response', res => {
-      if (res.statusCode >= 400) {
-        let b = ''; res.setEncoding('utf8');
-        res.on('data', d => (b += d));
-        res.on('end', () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
-        res.on('error', err => finish(err));
-        return;
-      }
-      let buf = '', head = '', sawData = false; res.setEncoding('utf8');
+      if (res.statusCode >= 400) { readErrorBody(res, finish); return; }
       const handleLine = raw => {
         const line = raw.trim();
         if (!line.startsWith('data:')) return;
-        sawData = true;
         const p = line.slice(5).trim(); if (p === '[DONE]') return;
         let j; try { j = JSON.parse(p); } catch { return; }
         try { onChunk(j); } catch (e) { req.destroy(); finish(e); }
       };
-      res.on('data', d => {
-        if (head.length < 300) head += d.slice(0, 300 - head.length);
-        buf += d; let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i); buf = buf.slice(i + 1);
-          handleLine(line);
-          if (isDone()) return;
-        }
-      });
+      const sink = makeSseSink({ req, finish, isDone, onLine: handleLine });
+      res.setEncoding('utf8');
+      res.on('data', d => sink.push(d));
       res.on('end', () => {
-        if (buf.trim()) handleLine(buf);
         // A 200 with no SSE data is an error page or a JSON error, not a reply.
-        finish(sawData ? undefined : new Error(head.trim() ? `unexpected API response: ${head.trim()}` : 'empty response from API'));
+        const head = sink.end();
+        finish(sink.sawData() ? undefined : new Error(head.trim() ? `unexpected API response: ${head.trim()}` : 'empty response from API'));
       });
       res.on('error', err => finish(err));
       res.on('close', () => { if (!isDone()) finish(new Error('stream closed prematurely')); });
@@ -187,6 +202,7 @@ export function chatStream(body, signal, onChunk) {
 }
 
 let modelsCache = null, modelsCacheUrl = '';
+const MAX_CACHED_MODELS = 400;
 export function getModels() {
   const anthropic = isAnthropic();
   const url = anthropic
@@ -199,25 +215,44 @@ export function getModels() {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const lib = u.protocol === 'http:' ? http : https;
+    let done = false;
+    const fail = e => { if (done) return; done = true; reject(e); };
     const req = lib.get(u, { headers }, res => {
-      let b = ''; res.setEncoding('utf8'); res.on('data', d => (b += d));
-      res.on('error', reject);
+      let b = ''; res.setEncoding('utf8');
+      res.on('data', d => {
+        if (b.length > LIMITS.MAX_MODELS_BODY) { req.destroy(); fail(new Error('models response too large')); return; }
+        b += d;
+      });
+      res.on('error', fail);
       res.on('end', () => {
-        if (res.statusCode >= 400) { reject(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)); return; }
+        if (done) return;
+        if (res.statusCode >= 400) { fail(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)); return; }
         try {
           const parsed = JSON.parse(b);
-          if (!Array.isArray(parsed.data)) { reject(new Error('invalid models response')); return; }
-          modelsCache = anthropic ? parsed.data.map(m => ({ id: m.id, context_length: m.max_input_tokens || 200000 })) : parsed.data;
-          modelsCacheUrl = url; resolve(modelsCache);
-        } catch (e) { reject(e); }
+          if (!Array.isArray(parsed.data)) { fail(new Error('invalid models response')); return; }
+          const list = (anthropic ? parsed.data.map(m => ({ id: m.id, context_length: m.max_input_tokens || 200000 })) : parsed.data)
+            .slice(0, MAX_CACHED_MODELS).map(m => ({
+              id: m && String(m.id || ''),
+              context_length: m && Number(m.context_length) || 0,
+              name: m && typeof m.name === 'string' ? m.name.slice(0, 200) : undefined,
+            })).filter(m => m.id);
+          modelsCache = list;
+          modelsCacheUrl = url;
+          done = true; resolve(list);
+        } catch (e) { fail(e); }
       });
     });
-    req.on('error', reject); req.setTimeout(15000, () => req.destroy(new Error('timeout')));
+    req.on('error', fail); req.setTimeout(15000, () => req.destroy(new Error('timeout')));
   });
 }
 export async function ctxLenFor(model) {
-  const fallback = isAnthropic() ? 200000 : 0;
-  try { const m = (await getModels()).find(x => x.id === model); return (m && m.context_length) || fallback; } catch { return fallback; }
+  const fallback = isAnthropic() ? 200000 : LIMITS.DEFAULT_CTX_MAX;
+  try {
+    const m = (await getModels()).find(x => x.id === model);
+    const n = (m && m.context_length) || fallback;
+    // A nonsensical context_length from a proxy must not disable compaction.
+    return n > 0 ? Math.min(n, 2000000) : fallback;
+  } catch { return fallback; }
 }
 
 // A full id wins; otherwise a number from the last /models list, or a unique substring.

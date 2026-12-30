@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-export const VERSION = '0.17.0';
+import { LIMITS } from './memory.mjs';
+export const VERSION = '0.17.1';
 export const HOME = os.homedir();
 export const CFG_DIR = path.join(HOME, '.config', 'ishcode');
 export const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -38,6 +39,7 @@ export function activeKey() {
 }
 export function persist(k, v) {
   cfg[k] = v; fileCfg[k] = v;
+  if (k === 'permissionRules' && Array.isArray(v)) fileCfg[k] = v.slice(0, 100);
   fs.mkdirSync(CFG_DIR, { recursive: true, mode: 0o700 });
   try { fs.chmodSync(CFG_DIR, 0o700); } catch {}
   const tmp = `${CFG_FILE}.${process.pid}.${Date.now()}.tmp`;
@@ -50,5 +52,5 @@ export function persist(k, v) {
     throw e;
   }
 }
-export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0, grants: new Set(), modelList: [] };
+export const state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: LIMITS.DEFAULT_CTX_MAX, subagentDepth: 0, grants: new Set(), modelList: [], asking: false };
 export const shortModel = () => (cfg.model || '').split('/').pop();

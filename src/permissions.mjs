@@ -13,15 +13,23 @@ const DEFAULTS = {
   subagent: { action: 'subagent', resource: a => a.agent || 'explore' },
 };
 
+const WILDCARD_CACHE = new Map();
 function wildcard(pattern, value) {
-  let source = '';
-  for (const ch of String(pattern)) {
-    if (ch === '*') source += '.*';
-    else if (ch === '?') source += '.';
-    else source += ('\\^$+?.()|[]{}'.includes(ch) ? '\\' + ch : ch);
+  let re = WILDCARD_CACHE.get(pattern);
+  if (re === undefined) {
+    let source = '';
+    for (const ch of String(pattern)) {
+      if (ch === '*') source += '.*';
+      else if (ch === '?') source += '.';
+      else source += ('\\^$+?.()|[]{}'.includes(ch) ? '\\' + ch : ch);
+    }
+    // 's' lets '*' span newlines, so multi-line commands cannot slip past a rule.
+    try { re = new RegExp('^' + source + '$', 's'); }
+    catch { re = null; }
+    if (WILDCARD_CACHE.size > 500) WILDCARD_CACHE.clear();
+    WILDCARD_CACHE.set(pattern, re);
   }
-  // 's' lets '*' span newlines, so multi-line commands cannot slip past a rule.
-  try { return new RegExp('^' + source + '$', 's').test(String(value)); }
+  try { return re ? re.test(String(value)) : false; }
   catch { return false; }
 }
 
@@ -47,7 +55,8 @@ const RANK = { allow: 0, ask: 1, deny: 2 };
 
 // Each command in a chain must pass on its own: `git status*` must not allow
 // `git status; rm -rf x`. This is a guard rail, not a shell parser or a sandbox.
-function shellPermission(command, fallback) {
+function shellPermission(rawCommand, fallback) {
+  const command = String(rawCommand || '').slice(0, 20000);
   const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
   const exact = rules.some(r => r && r.effect === 'allow' && r.resource === command);
   const whole = matchRules('shell', [command]);

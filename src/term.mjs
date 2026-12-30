@@ -1,3 +1,4 @@
+import { LIMITS } from './memory.mjs';
 let quietDepth = 0;
 export const setQuiet = quiet => { quietDepth = Math.max(0, quietDepth + (quiet ? 1 : -1)); };
 export const out = s => quietDepth ? true : process.stdout.write(s);
@@ -19,7 +20,8 @@ export function safeTerminal(text) {
 export function panel(text) {
   const inner = Math.max(10, cols() - 3);
   const rows = [];
-  for (const raw of safeTerminal(text).split('\n')) { let s = raw; do { rows.push(s.slice(0, inner)); s = s.slice(inner); } while (s.length); }
+  const clean = safeTerminal(String(text == null ? '' : text).slice(0, LIMITS.MAX_TERMINAL_TEXT));
+  for (const raw of clean.split('\n')) { let s = raw; do { rows.push(s.slice(0, inner)); s = s.slice(inner); } while (s.length && rows.length < 400); }
   const row = t => out(colorsEnabled() ? `\x1b[38;5;105m┃${BG} ${t.padEnd(inner)}${RST}\n` : `┃ ${t.padEnd(inner)}\n`);
   out('\n'); row(''); rows.forEach(row); row('');
 }

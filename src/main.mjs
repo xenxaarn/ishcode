@@ -6,14 +6,30 @@ import { cfg, persist, state, VERSION, HOME, HIST_FILE, MCP_FILE, isAnthropic, a
 import { out, cols, purple, green, amber, dim, red, bold, fmtK, panel, safeTerminal, spinStart, spinStop } from './term.mjs';
 import { getModels, ctxLenFor, resolveModel } from './api.mjs';
 import { completeLine } from './complete.mjs';
-import { newSession, saveSession, listSessions, exportSession } from './session.mjs';
-import { runTurn, compact, ask } from './agent.mjs';
+import { newSession, saveSession, listSessions, findRecentSession, loadSession, trimSession, exportSession } from './session.mjs';
+import { runTurn, compact, shedHistory, ask } from './agent.mjs';
+import { LIMITS, boundText, memPressure } from './memory.mjs';
 import { run, undo, expandMentions } from './tools.mjs';
 import { validatePermissionRule } from './permissions.mjs';
 import { getMcpTools, mcpStatus } from './mcp.mjs';
 import { createWorktree, listWorktrees, removeWorktree, isWorktree } from './worktree.mjs';
 
 const INIT = 'Inspect this project (list the structure, read the key files) and write a concise AGENTS.md in the project root covering: what it is, how to build/test/run, layout, and conventions. Keep it under 40 lines.';
+
+// Never keep more than MAX_TABS full transcripts resident in iSH's heap.
+function addTab(session) {
+  saveSession();
+  while (state.tabs.length >= LIMITS.MAX_TABS) {
+    let idx = state.tabs.findIndex((_, i) => i !== state.activeTab);
+    if (idx < 0) break;
+    state.tabs.splice(idx, 1);
+    if (idx < state.activeTab) state.activeTab--;
+  }
+  state.tabs.push(session);
+  state.activeTab = state.tabs.length - 1;
+  state.session = session;
+  state.lastCtx = 0;
+}
 
 function initTabs() {
   const s = newSession();
@@ -36,7 +52,10 @@ function switchTab(idx) {
 }
 initTabs();
 
-async function refreshCtx() { state.ctxMax = Number(process.env.ISHCODE_CTXMAX) || await ctxLenFor(cfg.model); }
+async function refreshCtx() {
+  const override = Number(process.env.ISHCODE_CTXMAX);
+  state.ctxMax = override > 0 ? Math.min(200000, override) : await ctxLenFor(cfg.model);
+}
 
 function showPrompt() {
   const ctx = state.lastCtx ? '  ' + dim(fmtK(state.lastCtx) + (state.ctxMax ? ` (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : '')) : '';
@@ -115,10 +134,10 @@ function printToolOutput(arg) {
   if (!o) { out(' ' + red('no such output') + dim(` (1-${list.length})`) + '\n'); return; }
   out(`\n ${amber(safeTerminal(o.name))} ${dim(safeTerminal(o.label || ''))}\n`);
   if (o.diff && !o.diff.isNew) {
-    o.diff.del.forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + ' - ' + safeTerminal(l))}\n`));
-    o.diff.add.forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + ' + ' + safeTerminal(l))}\n`));
+    o.diff.del.slice(0, 400).forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + ' - ' + safeTerminal(l))}\n`));
+    o.diff.add.slice(0, 400).forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + ' + ' + safeTerminal(l))}\n`));
   }
-  safeTerminal(o.text).split('\n').forEach(l => out(' ' + (o.ok ? dim(l) : red(l)) + '\n'));
+  safeTerminal(String(o.text || '').slice(0, 30000)).split('\n').forEach(l => out(' ' + (o.ok ? dim(l) : red(l)) + '\n'));
 }
 
 async function runPalette() {
@@ -186,13 +205,8 @@ const cmdMcp = async (arg, say) => {
   if (!info.servers.length) say(dim('create the servers map in mcp.json, then run /mcp reload'));
 };
 const openWorktreeTab = target => {
-  saveSession();
   process.chdir(target);
-  const session = newSession();
-  state.tabs.push(session);
-  state.activeTab = state.tabs.length - 1;
-  state.session = session;
-  state.lastCtx = 0;
+  addTab(newSession());
 };
 const cmdWorktree = async (arg, say, signal) => {
   const [sub = 'list', ...parts] = arg.trim().split(/\s+/);
@@ -229,6 +243,7 @@ const cmdExport = (arg, say) => {
   const match = destination.match(/^(md|json)(?:\s+|$)/i);
   if (match) { format = match[1].toLowerCase(); destination = destination.slice(match[0].length).trim(); }
   else if (/\.json$/i.test(destination)) format = 'json';
+  trimSession();
   const file = exportSession(state.session, format, destination || undefined);
   say(`exported ${format} to ${safeTerminal(path.relative(process.cwd(), file) || file)}`);
 };
@@ -245,12 +260,7 @@ const cmdTabs = (arg, say) => {
 const cmdTab = async (arg, say) => {
   if (!arg || arg === 'list') { await command('/tabs'); return; }
   if (arg === 'new') {
-    saveSession();
-    const s = newSession();
-    state.tabs.push(s);
-    state.activeTab = state.tabs.length - 1;
-    state.session = s;
-    state.lastCtx = 0;
+    addTab(newSession());
     say(green(`opened tab ${state.activeTab + 1}`));
   } else if (arg === 'next') {
     switchTab((state.activeTab + 1) % state.tabs.length);
@@ -323,11 +333,14 @@ const cmdCompact = async (arg, say, signal) => { spinStart('compacting'); const 
 const cmdUndo = (arg, say) => { const r = undo(); say(r ? green('reverted ') + r : dim('nothing to undo')); };
 const cmdNew = (arg, say) => { saveSession(); state.session = newSession(); state.tabs[state.activeTab] = state.session; state.lastCtx = 0; say(dim('new session')); };
 const cmdResume = (arg, say) => {
-  const all = listSessions();
-  if (!arg) { if (!all.length) say(dim('no saved sessions')); all.forEach((s, i) => say(`${amber(String(i + 1))} ${safeTerminal(s.title || '(untitled)')} ${dim('· ' + s.messages.length + ' msgs · ' + safeTerminal(s.cwd))}`)); return; }
-  const s = all[parseInt(arg, 10) - 1];
-  if (!s) { say(red('no such session')); return; }
-  saveSession(); state.session = s; state.tabs[state.activeTab] = s; activateSession(s); state.lastCtx = 0; say(`resumed ${green(safeTerminal(s.title || s.id))} ${dim('(' + s.messages.length + ' messages)')}`);
+  const all = listSessions(20);
+  if (!arg) { if (!all.length) say(dim('no saved sessions')); all.forEach((s, i) => say(`${amber(String(i + 1))} ${safeTerminal(boundText(s.title || '(untitled)', 80))} ${dim('· ' + s.messageCount + ' msgs · ' + safeTerminal(s.cwd))}`)); return; }
+  const meta = all[parseInt(arg, 10) - 1];
+  if (!meta) { say(red('no such session')); return; }
+  const s = loadSession(meta.id);
+  if (!s) { say(red('session could not be loaded')); return; }
+  saveSession(); state.session = s; state.tabs[state.activeTab] = s; activateSession(s); state.lastCtx = 0;
+  say(`resumed ${green(safeTerminal(boundText(s.title || s.id, 80)))} ${dim('(' + s.messages.length + ' messages)')}`);
 };
 const cmdExit = (arg, say) => { saveSession(); out('\x1b[?25h\n'); process.exit(0); };
 
@@ -380,21 +393,31 @@ async function main() {
     promptArgs.push(a);
   }
   if (resume) {
-    const last = listSessions(100).find(s => s.cwd === process.cwd());
+    const lastMeta = findRecentSession(process.cwd());
+    const last = lastMeta && loadSession(lastMeta.id);
     if (last) { state.session = last; state.tabs = [last]; activateSession(last); }
-    out(last ? ` ${dim('resumed')} ${green(safeTerminal(last.title || last.id))} ${dim(`(${last.messages.length} messages)`)}\n` : ` ${dim('no saved session for this directory')}\n`);
+    out(last ? ` ${dim('resumed')} ${green(safeTerminal(boundText(last.title || last.id, 80)))} ${dim(`(${last.messages.length} messages)`)}\n` : ` ${dim('no saved session for this directory')}\n`);
   }
   if (initialAgent) state.session.agent = initialAgent;
   if (oneShotYes && !promptArgs.length) { out('--yes is only valid with a one-shot prompt\n'); process.exitCode = 2; return; }
   if (promptArgs.length) {
     cfg.permission = oneShotYes ? 'auto' : 'ask'; // a saved /perm auto must not apply without --yes
     if (!activeKey()) { out('no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n'); process.exit(1); }
-    state.session.messages.push({ role: 'user', content: promptArgs.join(' ') }); state.session.title = state.session.title || promptArgs.join(' ').slice(0, 60);
+    const prompt = boundText(promptArgs.join(' '), LIMITS.MAX_MSG_CHARS);
+    state.session.messages.push({ role: 'user', content: prompt }); state.session.title = state.session.title || prompt.slice(0, 60);
     saveSession();
     try { await runTurn(new AbortController().signal); } catch (e) { spinStop(); out(`\n ${red('x ' + safeTerminal(e.message))}\n`); process.exitCode = 1; }
     saveSession(); return;
   }
-  let hist = []; try { hist = fs.readFileSync(HIST_FILE, 'utf8').split('\n').filter(Boolean).slice(-200).reverse(); } catch {}
+  let hist = [];
+  try {
+    const st = fs.statSync(HIST_FILE);
+    const len = Math.min(st.size, LIMITS.MAX_HIST_FILE);
+    const b = Buffer.alloc(len);
+    const fd = fs.openSync(HIST_FILE, 'r');
+    try { fs.readSync(fd, b, 0, len, st.size - len); } finally { fs.closeSync(fd); }
+    hist = b.toString('utf8').split('\n').filter(l => l && l.length <= 1000).slice(-200).reverse();
+  } catch {}
   state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist, completer: line => completeLine(line, Object.keys(COMMANDS)) });
   const rl = state.rl;
   out(`\n ${purple(bold('ishcode'))} ${dim(VERSION + ' · ' + cfg.model + ' · ' + process.cwd().replace(HOME, '~'))}\n ${dim('/menu palette · /help commands · ctrl+c to interrupt')}\n`);
@@ -415,7 +438,24 @@ async function main() {
   });
   rl.on('close', () => { saveSession(); out('\x1b[?25h\n'); process.exit(0); });
   let pend = [], timer = null;
-  rl.on('line', raw => { if (busy) return; pend.push(raw); clearTimeout(timer); timer = setTimeout(flush, 40); });
+  const recordHistory = line => {
+    if (line.length > 1000) return;
+    try {
+      fs.mkdirSync(path.dirname(HIST_FILE), { recursive: true });
+      fs.appendFileSync(HIST_FILE, line.replace(/\n/g, ' ') + '\n', { mode: 0o600 });
+      const st = fs.statSync(HIST_FILE);
+      if (st.size > LIMITS.MAX_HIST_FILE) {
+        const keep = fs.readFileSync(HIST_FILE, 'utf8').split('\n').filter(Boolean).slice(-150);
+        fs.writeFileSync(HIST_FILE, keep.join('\n') + '\n', { mode: 0o600 });
+      }
+    } catch {}
+  };
+  // Shed history if the process drifts toward the heap ceiling while idle.
+  const watchdog = setInterval(() => {
+    if (memPressure() === 'critical') { shedHistory(LIMITS.MAX_HISTORY_CHARS / 3); state.toolOutputs.length = Math.min(state.toolOutputs.length, 5); }
+  }, 30000);
+  if (watchdog.unref) watchdog.unref();
+  rl.on('line', raw => { if (busy) return; pend.push(boundText(raw, LIMITS.MAX_MSG_CHARS)); if (pend.length > 20) pend.shift(); clearTimeout(timer); timer = setTimeout(flush, 40); });
   async function flush() {
     const lines = pend; pend = []; if (!lines.length) return;
     if (process.stdin.isTTY && process.stdout.isTTY) { let rows = 0; lines.forEach((l, i) => { rows += Math.max(1, Math.ceil(((i ? 0 : 2) + l.length) / cols())); }); out(`\x1b[${rows}A\r\x1b[J`); }
@@ -426,9 +466,7 @@ async function main() {
       if (!picked) { showPrompt(); return; }
       line = picked;
     }
-    if (!/^\/key(\s|$)/.test(line)) {
-      try { fs.mkdirSync(path.dirname(HIST_FILE), { recursive: true }); fs.appendFileSync(HIST_FILE, line.replace(/\n/g, ' ') + '\n', { mode: 0o600 }); } catch {}
-    }
+    if (!/^\/key(\s|$)/.test(line)) recordHistory(line);
     let send = line;
     if (line === '/init') send = INIT;
     else if (line === '/retry') {
@@ -454,7 +492,7 @@ async function main() {
       busy = false; showPrompt(); return;
     }
     if (!activeKey()) { out(` ${red('no API key')} ${dim('use /key <key>')}\n`); showPrompt(); return; }
-    panel(line);
+    panel(boundText(line, LIMITS.MAX_TERMINAL_TEXT));
     const m = expandMentions(send); m.attached.forEach(x => out(` ${dim('+ ' + x)}\n`));
     busy = true; ac = new AbortController();
     state.session.messages.push({ role: 'user', content: m.text }); if (!state.session.title) state.session.title = line.slice(0, 60);
@@ -465,4 +503,13 @@ async function main() {
   }
   showPrompt();
 }
+
+// Don't take down the whole CLI for an unexpected async error or transient
+// allocation failure; report it and let the user continue or /resume.
+process.on('unhandledRejection', err => {
+  try { spinStop(); out(`\n ${red('x ' + safeTerminal(String(err && err.message || err)).slice(0, 300))}\n`); } catch {}
+});
+process.on('uncaughtException', err => {
+  try { spinStop(); out(`\n ${red('x ' + safeTerminal(String(err && err.message || err)).slice(0, 300))}\n`); } catch {}
+});
 main();

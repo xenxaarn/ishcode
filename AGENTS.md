@@ -15,7 +15,7 @@ ishcode is a tiny terminal coding agent for iSH (Linux shell on iPhone), written
 - `src/permissions.mjs` — ordered resource-scoped allow/ask/deny rules.
 - `src/mcp.mjs` — optional local stdio MCP client; `src/worktree.mjs` — Git worktree helpers.
 - `src/term.mjs` — ANSI helpers, panels, markdown-lite, spinner.
-- `src/session.mjs` — JSON sessions and exports; `src/config.mjs` — config/shared state; `src/http.mjs` — HTTP wire helper; `src/polyfill.mjs` — AbortController shim for Node 14.
+- `src/session.mjs` — JSON sessions and exports; `src/config.mjs` — config/shared state; `src/memory.mjs` — shared RAM/heap limits and pressure check; `src/http.mjs` — HTTP wire helper; `src/polyfill.mjs` — AbortController shim for Node 14.
 - `src/complete.mjs` — Tab completion.
 - `dist/` — built bundle. `README.md` — full docs.
 

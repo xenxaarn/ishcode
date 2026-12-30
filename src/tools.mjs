@@ -6,19 +6,32 @@ import { spawn } from 'node:child_process';
 import { cfg, HOME, VERSION } from './config.mjs';
 import { toolPermission } from './permissions.mjs';
 import { wire } from './http.mjs';
+import { LIMITS, boundText } from './memory.mjs';
 
 const P = p => path.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
-export const cap = (s, n = 20000) => (s.length > n ? s.slice(0, n / 2) + '\n...[truncated]...\n' + s.slice(-n / 2) : s);
+export const cap = (s, n = 20000) => {
+  const str = String(s == null ? '' : s);
+  return str.length > n ? str.slice(0, n / 2) + '\n...[truncated]...\n' + str.slice(-n / 2) : str;
+};
 const isBinary = buf => buf.subarray(0, 512).includes(0);
 const undoStack = [];
+let undoBytes = 0;
 function snap(f) {
   const ex = fs.existsSync(f);
+  let content = null, bytes = 0;
   if (ex) {
     // Too big to snapshot: leave a marker so /undo never reverts an older, unrelated file.
     if (fs.statSync(f).size > 1e6) { undoStack.push({ f, skipped: true }); return; }
+    content = fs.readFileSync(f, 'utf8');
+    bytes = Buffer.byteLength(content);
+    if (bytes > 1e6) { undoStack.push({ f, skipped: true }); return; }
   }
-  undoStack.push({ f, existed: ex, content: ex ? fs.readFileSync(f, 'utf8') : null, mode: ex ? fs.statSync(f).mode & 0o777 : null });
-  if (undoStack.length > 50) undoStack.shift();
+  undoStack.push({ f, existed: ex, content, mode: ex ? fs.statSync(f).mode & 0o777 : null });
+  undoBytes += bytes;
+  while ((undoStack.length > LIMITS.MAX_SNAPSHOTS || undoBytes > LIMITS.MAX_SNAPSHOT_BYTES) && undoStack.length > 1) {
+    const old = undoStack.shift();
+    undoBytes -= old.content ? Buffer.byteLength(old.content) : 0;
+  }
 }
 function writeAtomic(f, content, mode) {
   const tmp = `${f}.${process.pid}.${Date.now()}.tmp`;
@@ -33,6 +46,7 @@ function writeAtomic(f, content, mode) {
 }
 export function undo() {
   const s = undoStack.pop(); if (!s) return null;
+  if (s.content) undoBytes = Math.max(0, undoBytes - Buffer.byteLength(s.content));
   if (s.skipped) throw new Error(`cannot undo ${path.relative(process.cwd(), s.f) || s.f}: it was over 1 MB, no snapshot kept`);
   if (s.existed) writeAtomic(s.f, s.content, s.mode);
   else { try { fs.unlinkSync(s.f); } catch {} }
@@ -46,16 +60,23 @@ export function lineDiff(a, b) {
 }
 export function expandMentions(text) {
   const att = []; let extra = ''; const seen = new Set();
-  for (const m of text.matchAll(/(?:^|\s)@([\w.\/~-]+)/g)) {
+  let attachedChars = 0;
+  const MAX_ATTACHED = 120000, MAX_FILES = 8;
+  for (const m of String(text || '').matchAll(/(?:^|\s)@([\w.\/~-]+)/g)) {
+    if (att.length >= MAX_FILES || attachedChars >= MAX_ATTACHED) {
+      att.push(`${m[1]} (skipped: attachment limit)`);
+      continue;
+    }
     const p = P(m[1]); if (seen.has(p)) continue; seen.add(p);
     try {
       const st = fs.statSync(p);
       if (st.isFile() && st.size < 100000) {
         const raw = fs.readFileSync(p);
         if (isBinary(raw)) { att.push(`${m[1]} (skipped binary)`); continue; }
-        const c = raw.toString('utf8');
+        const c = boundText(raw.toString('utf8'), 60000);
         att.push(`${m[1]} (${c.split('\n').length} lines)`);
         extra += `\n\n<file path="${m[1]}">\n${c}\n</file>`;
+        attachedChars += c.length;
       }
     } catch {}
   }
@@ -87,8 +108,20 @@ export function run(cmd, args, signal, timeout = 120) {
     if (signal && signal.aborted) { res({ ok: false, code: 130, text: '[aborted]' }); return; }
     let done = false;
     const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
-    let buf = '', timedOut = false, grace = null;
-    const add = d => { buf += d; if (buf.length > 2e6) buf = buf.slice(-1e6); };
+    let buf = '', timedOut = false, grace = null, killedForMemory = false;
+    const MAX_RUN_BUF = 600000;
+    const add = d => {
+      if (buf.length + d.length > MAX_RUN_BUF) {
+        // Keep head and tail instead of concatenating a huge chunk first.
+        const keep = MAX_RUN_BUF - d.length;
+        if (keep > 0) buf = (buf.slice(0, Math.floor(keep / 2)) + d + buf.slice(-Math.ceil(keep / 2))).slice(-MAX_RUN_BUF);
+        else buf = d.slice(-MAX_RUN_BUF);
+        killedForMemory = true;
+        kill();
+        return;
+      }
+      buf += d;
+    };
     p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
     p.stdout.on('data', add); p.stderr.on('data', add);
     const kill = () => {
@@ -102,7 +135,7 @@ export function run(cmd, args, signal, timeout = 120) {
       if (signal) signal.removeEventListener('abort', kill);
       res(r);
     };
-    const result = code => ({ ok: code === 0 && !timedOut, code, text: cap(buf) + (timedOut ? '\n[timeout]' : '') });
+    const result = code => ({ ok: code === 0 && !timedOut, code, text: cap(buf) + (timedOut ? '\n[timeout]' : '') + (killedForMemory ? '\n[output limit exceeded; killed]' : '') });
     const secs = Math.min(3600, Math.max(1, Number(timeout) || 120));
     const t = setTimeout(() => { timedOut = true; kill(); }, secs * 1000);
     if (signal) signal.addEventListener('abort', kill, { once: true });
@@ -125,39 +158,74 @@ function globRe(g) {
   }
   return new RegExp('^' + r + '$');
 }
-function walk(root, re, acc, rel = '', max = 300) {
-  if (acc.length >= max) return;
+function walk(root, re, acc, rel = '', max = 300, depth = 0) {
+  if (acc.length >= max || depth > 24) return;
   let ents; try { ents = fs.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { return; }
   for (const e of ents) {
     if (acc.length >= max) return;
     if (e.name === '.git' || e.name === 'node_modules') continue;
     const r = rel ? rel + '/' + e.name : e.name;
-    if (e.isDirectory()) walk(root, re, acc, r, max); else if (re.test(r)) acc.push(r);
+    if (e.isDirectory()) walk(root, re, acc, r, max, depth + 1); else if (re.test(r)) acc.push(r);
   }
+}
+function listDir(f, max = 500) {
+  if (fs.opendirSync) {
+    const names = [];
+    let dir;
+    try { dir = fs.opendirSync(f); } catch (e) { return { names, error: e }; }
+    try {
+      let ent;
+      while (names.length < max && (ent = dir.readSync())) names.push(ent.name + (ent.isDirectory() ? '/' : ''));
+    } finally { try { dir.closeSync(); } catch {} }
+    return { names, truncated: names.length >= max };
+  }
+  const names = fs.readdirSync(f, { withFileTypes: true }).slice(0, max).map(e => e.name + (e.isDirectory() ? '/' : ''));
+  return { names, truncated: names.length >= max };
+}
+// Only convert the requested line range to a string; counting lines on the raw
+// Buffer avoids materializing a multi-megabyte string + array of every line.
+function readLines(raw, off, lim, maxChars = 30000) {
+  let lineStart = 0, total = 0, text = '', emitted = 0, readEnd = false;
+  for (let i = 0; i <= raw.length; i++) {
+    if (i < raw.length && raw[i] !== 10) continue;
+    if (i < raw.length || i > lineStart) total++;
+    if (total >= off && emitted < lim && !readEnd) {
+      const add = (text ? '\n' : '') + String(total).padStart(5) + '\t' + raw.toString('utf8', lineStart, i);
+      if (text.length + add.length > maxChars) { readEnd = true; text += '\n...[output truncated]'; }
+      else { text += add; emitted++; }
+    }
+    lineStart = i + 1;
+  }
+  return { text, total, end: off - 1 + emitted, readEnd };
 }
 
 function searchFiles(files, { relFor, re, signal }) {
   const hits = [];
+  let chars = 0;
   for (const f of files) {
     if (signal && signal.aborted) break;
-    if (hits.length >= 200) break;
+    if (hits.length >= 200 || chars >= 60000) break;
     let raw; try { const fst = fs.statSync(f); if (fst.size > 2e6) continue; raw = fs.readFileSync(f); } catch { continue; }
     if (isBinary(raw)) continue;
     const lines = raw.toString('utf8').split('\n');
     const rel = relFor(f);
     for (let i = 0; i < lines.length; i++) {
       if (re.test(lines[i])) {
-        hits.push(`${rel}:${i + 1}:${lines[i]}`);
-        if (hits.length >= 200) break;
+        const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
+        hits.push(hit); chars += hit.length;
+        if (hits.length >= 200 || chars >= 60000) break;
       }
     }
   }
   if (hits.length >= 200) hits.push('[stopped at 200 matches; narrow the pattern or path]');
+  else if (chars >= 60000) hits.push('[stopped at output limit; narrow the pattern or path]');
   return hits.length ? hits.join('\n') : 'no matches';
 }
 
 function pureGrep(pattern, targetPath, include, signal) {
-  const re = new RegExp(pattern, 'i');
+  if (typeof pattern !== 'string') return 'Error: pattern must be a string';
+  if (pattern.length > 500) return 'Error: pattern too long (max 500 characters)';
+  let re; try { re = new RegExp(pattern, 'i'); } catch (e) { return 'Error: invalid regex: ' + e.message; }
   const base = P(targetPath || '.');
   const incRe = include ? globRe(include) : null;
   const files = [];
@@ -185,11 +253,11 @@ function fetchText(url, depth = 0, signal = null) {
     if (signal && signal.aborted) { reject(new Error('aborted')); return; }
     let u; try { u = new URL(url); } catch (e) { reject(e); return; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') { reject(new Error('unsupported protocol: ' + u.protocol)); return; }
-    const lib = u.protocol === 'http:' ? http : https;
-    const req = lib.get(u, { headers: { 'User-Agent': `ishcode/${VERSION}`, Accept: 'text/html,text/plain,*/*' } });
+    const req = libGet(u);
     const { finish, cleanup } = wire(req, {
       signal,
       timeoutMs: 20000,
+      maxMs: 60000,
       settle: (err, val) => (err ? reject(err) : resolve(val)),
     });
     req.on('error', err => finish(err));
@@ -200,15 +268,26 @@ function fetchText(url, depth = 0, signal = null) {
         resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
         return;
       }
-      let b = ''; res.setEncoding('utf8');
+      let b = '', truncated = false; res.setEncoding('utf8');
+      const limit = LIMITS.MAX_WEB_BODY;
       res.on('data', d => {
+        if (b.length + d.length > limit) {
+          b += d.slice(0, Math.max(0, limit - b.length));
+          truncated = true;
+          res.destroy();
+          finish(null, { status: res.statusCode, body: b });
+          return;
+        }
         b += d;
-        if (b.length > 2e6) { const body = b.slice(0, 2e6); res.destroy(); finish(null, { status: res.statusCode, body }); }
       });
-      res.on('end', () => finish(null, { status: res.statusCode, body: b }));
+      res.on('end', () => finish(null, { status: res.statusCode, body: b, truncated }));
       res.on('error', err => finish(err));
     });
   });
+}
+function libGet(u) {
+  const lib = u.protocol === 'http:' ? http : https;
+  return lib.get(u, { headers: { 'User-Agent': `ishcode/${VERSION}`, Accept: 'text/html,text/plain,*/*' } });
 }
 const htmlText = b => /<html|<body|<!doctype/i.test(b)
   ? b.replace(/<(script|style)[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim()
@@ -221,18 +300,18 @@ export async function execTool(name, a, signal) {
       case 'read': {
         const f = P(a.path);
         const st = fs.statSync(f);
-        if (st.isDirectory()) return { ok: true, text: cap(fs.readdirSync(f, { withFileTypes: true }).map(e => e.name + (e.isDirectory() ? '/' : '')).join('\n'), 30000) };
+        if (st.isDirectory()) {
+          const d = listDir(f);
+          return { ok: true, text: cap(d.names.join('\n'), 30000) + (d.truncated ? '\n[only the first 500 entries were listed]' : '') };
+        }
         if (st.size > 2e6) return { ok: false, text: 'Error: file exceeds 2 MB; use a smaller range or shell tools' };
         const raw = fs.readFileSync(f);
         if (isBinary(raw)) return { ok: false, text: 'Error: refusing to display a binary file' };
         const off = Math.max(1, Math.floor(Number(a.offset) || 1));
         const lim = Math.min(5000, Math.max(1, Math.floor(Number(a.limit) || 2000)));
-        const all = raw.toString('utf8').split('\n');
-        const total = all[all.length - 1] === '' ? all.length - 1 : all.length;
-        const lines = all.slice(off - 1, off - 1 + lim);
-        const end = off - 1 + lines.length;
-        const more = end < total ? `\n[lines ${off}-${end} of ${total}; use offset ${end + 1} for more]` : '';
-        return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}\t${l}`).join('\n'), 30000) + more };
+        const r = readLines(raw, off, lim);
+        const more = r.end < r.total ? `\n[lines ${off}-${r.end} of ${r.total}; use offset ${r.end + 1} for more]` : '';
+        return { ok: true, text: r.text + more };
       }
       case 'write': {
         if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
@@ -244,7 +323,7 @@ export async function execTool(name, a, signal) {
         const old = had ? fs.readFileSync(f, 'utf8') : '';
         const mode = had ? fs.statSync(f).mode & 0o777 : null;
         snap(f); fs.mkdirSync(path.dirname(f), { recursive: true }); writeAtomic(f, a.content, mode);
-        return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split('\n'), at: 1, isNew: true } };
+        return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(boundText(old, 100000), boundText(a.content, 100000)) : { del: [], add: boundText(a.content, 20000).split('\n'), at: 1, isNew: true } };
       }
       case 'edit': {
         if (signal && signal.aborted) return { ok: false, text: '[aborted]' };
@@ -262,11 +341,14 @@ export async function execTool(name, a, signal) {
         const updated = t.split(a.old_string).join(a.new_string);
         const mode = fs.statSync(f).mode & 0o777;
         snap(f); writeAtomic(f, updated, mode);
-        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? 's' : ''})`, diff: lineDiff(t, updated) };
+        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? 's' : ''})`, diff: lineDiff(boundText(t, 100000), boundText(updated, 100000)) };
       }
       case 'glob': { const acc = []; walk(P(a.path || '.'), globRe(a.pattern), acc); return { ok: true, text: (acc.join('\n') || 'no matches') + (acc.length >= 300 ? '\n[stopped at 300 matches]' : '') }; }
       case 'grep': { return { ok: true, text: pureGrep(a.pattern, a.path, a.include, signal) }; }
-      case 'webfetch': { const r = await fetchText(a.url, 0, signal); return { ok: r.status < 400, text: cap(`[${r.status}]\n` + htmlText(r.body), 15000) }; }
+      case 'webfetch': {
+        const r = await fetchText(a.url, 0, signal);
+        return { ok: r.status < 400, text: cap(`[${r.status}]\n` + htmlText(r.body), 15000) + (r.truncated ? '\n[page truncated]' : '') };
+      }
       default: return { ok: false, text: 'Error: unknown tool ' + name };
     }
   } catch (e) { return { ok: false, text: 'Error: ' + e.message }; }

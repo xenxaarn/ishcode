@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { MCP_FILE, VERSION } from './config.mjs';
+import { LIMITS, boundText } from './memory.mjs';
 
 const runtimes = new Map();
 const toolIndex = new Map();
@@ -54,7 +55,7 @@ class StdioClient {
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data', chunk => this.onData(chunk));
     this.child.stderr.setEncoding('utf8');
-    this.child.stderr.on('data', chunk => { this.stderr = (this.stderr + chunk).slice(-4000); });
+    this.child.stderr.on('data', chunk => { this.stderr = (this.stderr + chunk).slice(-4000); if (this.stderr.length > 8000) this.stderr = this.stderr.slice(-4000); });
     this.child.on('error', error => this.failAll(error));
     this.child.on('close', code => {
       this.closed = true;
@@ -63,18 +64,24 @@ class StdioClient {
   }
 
   onData(chunk) {
-    this.buffer += chunk;
-    if (this.buffer.length > 2e6) {
+    if (this.buffer.length + chunk.length > LIMITS.MAX_MCP_BUF) {
       this.buffer = '';
       this.failAll(new Error(`MCP server ${this.name} sent too much buffered output`));
       this.child.kill();
       return;
     }
+    this.buffer += chunk;
     let at;
     while ((at = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, at).trim();
       this.buffer = this.buffer.slice(at + 1);
       if (!line) continue;
+      if (line.length > LIMITS.MAX_MCP_BUF) {
+        this.buffer = '';
+        this.failAll(new Error(`MCP server ${this.name} sent an oversized line`));
+        this.child.kill();
+        return;
+      }
       let message;
       try { message = JSON.parse(line); } catch { continue; }
       if (message.id == null) continue;
@@ -82,8 +89,13 @@ class StdioClient {
       if (!waiter) continue;
       clearTimeout(waiter.timer);
       this.pending.delete(String(message.id));
-      if (message.error) waiter.reject(new Error(message.error.message || JSON.stringify(message.error)));
+      if (message.error) waiter.reject(new Error(message.error.message || boundText(JSON.stringify(message.error), 300)));
       else waiter.resolve(message.result || {});
+    }
+    if (this.buffer.length > LIMITS.MAX_MCP_BUF) {
+      this.buffer = '';
+      this.failAll(new Error(`MCP server ${this.name} sent too much buffered output`));
+      this.child.kill();
     }
   }
 
@@ -171,7 +183,10 @@ class StdioClient {
 
 function normalizeSchema(schema) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return { type: 'object', properties: {} };
-  const result = JSON.parse(JSON.stringify(schema));
+  let result;
+  try { result = JSON.parse(JSON.stringify(schema)); }
+  catch { return { type: 'object', properties: {} }; }
+  if (JSON.stringify(result).length > LIMITS.MAX_MCP_SCHEMA) return { type: 'object', properties: {} };
   if (!result.type) result.type = 'object';
   if (result.type === 'object' && (!result.properties || typeof result.properties !== 'object')) result.properties = {};
   return result;
@@ -233,7 +248,13 @@ export async function callMcpTool(name, args, signal) {
   if (!info) return { ok: false, text: 'Error: MCP tool is no longer available; run /mcp reload' };
   try {
     const result = await info.client.request('tools/call', { name: info.toolName, arguments: args || {} }, signal);
-    const text = (result.content || []).map(block => block && block.type === 'text' ? block.text : `[${block && block.type || 'content'} result omitted]`).join('\n');
+    const blocks = Array.isArray(result.content) ? result.content.slice(0, 100) : [];
+    let text = '';
+    for (const block of blocks) {
+      if (text.length >= 30000) break;
+      const part = block && block.type === 'text' ? String(block.text || '').slice(0, 30000) : `[${block && block.type || 'content'} result omitted]`;
+      text += (text ? '\n' : '') + part;
+    }
     const bounded = text.length > 30000 ? text.slice(0, 30000) + '\n...[MCP output truncated]' : text;
     return { ok: !result.isError, text: bounded || '(no text output)' };
   } catch (error) { return { ok: false, text: `MCP ${info.serverName}/${info.toolName}: ${error.message}` }; }

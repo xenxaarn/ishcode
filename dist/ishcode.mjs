@@ -42,7 +42,89 @@ import readline from "node:readline";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-var VERSION = "0.17.0";
+
+// src/memory.mjs
+import v8 from "node:v8";
+var LIMITS = {
+  MAX_MSG_CHARS: 2e4,
+  // a single tool result or assistant message in history
+  MAX_HISTORY_MSGS: 100,
+  // messages kept in an active session
+  MAX_HISTORY_CHARS: 14e4,
+  // total characters kept in an active session
+  MAX_REQUEST_CHARS: 16e4,
+  // serialized history sent in one API request
+  MAX_STREAM_TEXT: 16e4,
+  // assistant text accumulated in one step
+  MAX_TOOL_ARGS: 8e4,
+  // JSON arguments for one tool call
+  MAX_TOOL_CALLS: 16,
+  // tool calls executed in one step
+  MAX_SSE_LINE: 262144,
+  // one SSE data line
+  MAX_SSE_BUF: 262144,
+  // in-flight SSE buffer
+  MAX_ERROR_BODY: 4096,
+  // HTTP error body kept for display
+  MAX_MODELS_BODY: 2e6,
+  // /models response body
+  MAX_WEB_BODY: 6e5,
+  // webfetch response body
+  MAX_MCP_BUF: 262144,
+  // MCP stdout line buffer
+  MAX_MCP_SCHEMA: 2e4,
+  // one MCP tool inputSchema
+  MAX_SNAPSHOT_BYTES: 4e6,
+  // total /undo snapshots held in RAM
+  MAX_SNAPSHOTS: 20,
+  MAX_TABS: 8,
+  MAX_TERMINAL_TEXT: 8e3,
+  // panel display cap
+  MAX_HIST_FILE: 128e3,
+  // persistent input history file
+  DEFAULT_CTX_MAX: 32e3,
+  // used when the endpoint does not publish context size
+  MAX_HEAP_BYTES: 96 * 1024 * 1024
+  // absolute heap budget on a constrained device
+};
+function boundText(text, max = LIMITS.MAX_MSG_CHARS) {
+  const s = String(text == null ? "" : text);
+  if (s.length <= max) return s;
+  const half = Math.floor(max / 2);
+  return s.slice(0, half) + "\n...[trimmed]...\n" + s.slice(-(max - half));
+}
+function approxChars(value) {
+  if (typeof value === "string") return value.length;
+  if (Array.isArray(value)) return value.reduce((n, x) => n + approxChars(x), 0);
+  if (value && typeof value === "object") {
+    let n = 0;
+    for (const k of Object.keys(value)) n += k.length + approxChars(value[k]);
+    return n;
+  }
+  return value == null ? 0 : String(value).length;
+}
+function heapUsed() {
+  return process.memoryUsage().heapUsed;
+}
+function heapBudget() {
+  let limit = LIMITS.MAX_HEAP_BYTES;
+  try {
+    limit = Math.min(limit, v8.getHeapStatistics().heap_size_limit);
+  } catch {
+  }
+  const custom = Number(process.env.ISHCODE_MEMMAX);
+  if (custom > 0) limit = Math.min(limit, custom);
+  return limit;
+}
+function memPressure() {
+  const used = heapUsed(), budget = heapBudget();
+  if (used > budget * 0.82) return "critical";
+  if (used > budget * 0.62) return "high";
+  return "ok";
+}
+
+// src/config.mjs
+var VERSION = "0.17.1";
 var HOME = os.homedir();
 var CFG_DIR = path.join(HOME, ".config", "ishcode");
 var CFG_FILE = path.join(CFG_DIR, "config.json");
@@ -86,6 +168,7 @@ function activeKey() {
 function persist(k, v) {
   cfg[k] = v;
   fileCfg[k] = v;
+  if (k === "permissionRules" && Array.isArray(v)) fileCfg[k] = v.slice(0, 100);
   fs.mkdirSync(CFG_DIR, { recursive: true, mode: 448 });
   try {
     fs.chmodSync(CFG_DIR, 448);
@@ -107,7 +190,7 @@ function persist(k, v) {
     throw e;
   }
 }
-var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: 0, subagentDepth: 0, grants: /* @__PURE__ */ new Set(), modelList: [] };
+var state = { session: null, tabs: [], activeTab: 0, toolOutputs: [], rl: null, lastCtx: 0, ctxMax: LIMITS.DEFAULT_CTX_MAX, subagentDepth: 0, grants: /* @__PURE__ */ new Set(), modelList: [], asking: false };
 var shortModel = () => (cfg.model || "").split("/").pop();
 
 // src/term.mjs
@@ -135,12 +218,13 @@ function safeTerminal(text) {
 function panel(text) {
   const inner = Math.max(10, cols() - 3);
   const rows = [];
-  for (const raw of safeTerminal(text).split("\n")) {
+  const clean = safeTerminal(String(text == null ? "" : text).slice(0, LIMITS.MAX_TERMINAL_TEXT));
+  for (const raw of clean.split("\n")) {
     let s = raw;
     do {
       rows.push(s.slice(0, inner));
       s = s.slice(inner);
-    } while (s.length);
+    } while (s.length && rows.length < 400);
   }
   const row = (t) => out(colorsEnabled() ? `\x1B[38;5;105m\u2503${BG} ${t.padEnd(inner)}${RST}
 ` : `\u2503 ${t.padEnd(inner)}
@@ -188,10 +272,12 @@ import http from "node:http";
 import https from "node:https";
 
 // src/http.mjs
-function wire(req, { signal, timeoutMs = 6e4, settle }) {
+function wire(req, { signal, timeoutMs = 6e4, maxMs = 0, settle }) {
   let done = false;
+  let total = null;
   const cleanup = () => {
     if (signal) signal.removeEventListener("abort", onAbort);
+    if (total) clearTimeout(total);
   };
   const finish = (err, val) => {
     if (done) return;
@@ -203,11 +289,21 @@ function wire(req, { signal, timeoutMs = 6e4, settle }) {
     req.destroy();
     finish(new Error("aborted"));
   };
-  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      return { req, finish, cleanup, isDone: () => done };
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   req.setTimeout(timeoutMs, () => {
     req.destroy();
     finish(new Error("timeout"));
   });
+  if (maxMs > 0) total = setTimeout(() => {
+    req.destroy();
+    finish(new Error("timeout"));
+  }, maxMs);
   return { req, finish, cleanup, isDone: () => done };
 }
 
@@ -255,6 +351,46 @@ function toAnthropicBody(body) {
   if (tools.length) out2.tools = tools;
   return out2;
 }
+function makeSseSink({ req, finish, isDone, onLine, limit = LIMITS.MAX_SSE_BUF }) {
+  let buf = "", head = "", sawData = false;
+  return {
+    sawData: () => sawData,
+    push(chunk) {
+      if (head.length < 300) head += chunk.slice(0, 300 - head.length);
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (line.length > LIMITS.MAX_SSE_LINE) {
+          req.destroy();
+          finish(new Error("API stream line too large"));
+          return;
+        }
+        if (line.trim().startsWith("data:")) sawData = true;
+        onLine(line);
+        if (isDone()) return;
+      }
+      if (buf.length > limit) {
+        req.destroy();
+        finish(new Error("API stream buffer too large"));
+      }
+    },
+    end() {
+      if (buf.trim() && buf.length <= LIMITS.MAX_SSE_LINE) onLine(buf);
+      return head.trim();
+    }
+  };
+}
+function readErrorBody(res, finish) {
+  let b = "";
+  res.setEncoding("utf8");
+  res.on("data", (d) => {
+    if (b.length < LIMITS.MAX_ERROR_BODY) b += d.slice(0, LIMITS.MAX_ERROR_BODY - b.length);
+  });
+  res.on("end", () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
+  res.on("error", (err) => finish(err));
+}
 function anthropicStream(body, signal, onChunk) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) {
@@ -279,21 +415,17 @@ function anthropicStream(body, signal, onChunk) {
     const { finish, isDone } = wire(req, {
       signal,
       timeoutMs: 6e4,
+      maxMs: 9e5,
       settle: (err) => err ? reject(err) : resolve()
     });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 400) {
-        let b = "";
-        res.setEncoding("utf8");
-        res.on("data", (d) => b += d);
-        res.on("end", () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
-        res.on("error", (err) => finish(err));
+        readErrorBody(res, finish);
         return;
       }
-      let buf = "", toolIdx = -1, promptToks = 0, outToks = 0;
+      let toolIdx = -1, promptToks = 0, outToks = 0;
       const blockToToolIdx = /* @__PURE__ */ new Map();
-      res.setEncoding("utf8");
       const handleLine = (raw) => {
         const line = raw.trim();
         if (!line.startsWith("data:")) return;
@@ -305,7 +437,7 @@ function anthropicStream(body, signal, onChunk) {
           return;
         }
         try {
-          if (ev.type === "error") throw new Error(ev.error && ev.error.message || JSON.stringify(ev));
+          if (ev.type === "error") throw new Error(ev.error && ev.error.message || boundText(JSON.stringify(ev), 300));
           if (ev.type === "message_start" && ev.message && ev.message.usage) {
             promptToks = ev.message.usage.input_tokens || 0;
           } else if (ev.type === "content_block_start" && ev.content_block && ev.content_block.type === "tool_use") {
@@ -331,18 +463,11 @@ function anthropicStream(body, signal, onChunk) {
           finish(e);
         }
       };
-      res.on("data", (d) => {
-        buf += d;
-        let i;
-        while ((i = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, i);
-          buf = buf.slice(i + 1);
-          handleLine(line);
-          if (isDone()) return;
-        }
-      });
+      const sink = makeSseSink({ req, finish, isDone, onLine: handleLine });
+      res.setEncoding("utf8");
+      res.on("data", (d) => sink.push(d));
       res.on("end", () => {
-        if (buf.trim()) handleLine(buf);
+        sink.end();
         finish();
       });
       res.on("error", (err) => finish(err));
@@ -373,24 +498,18 @@ function openaiStream(body, signal, onChunk) {
     const { finish, isDone } = wire(req, {
       signal,
       timeoutMs: 6e4,
+      maxMs: 9e5,
       settle: (err) => err ? reject(err) : resolve()
     });
     req.on("error", (err) => finish(err));
     req.on("response", (res) => {
       if (res.statusCode >= 400) {
-        let b = "";
-        res.setEncoding("utf8");
-        res.on("data", (d) => b += d);
-        res.on("end", () => finish(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`)));
-        res.on("error", (err) => finish(err));
+        readErrorBody(res, finish);
         return;
       }
-      let buf = "", head = "", sawData = false;
-      res.setEncoding("utf8");
       const handleLine = (raw) => {
         const line = raw.trim();
         if (!line.startsWith("data:")) return;
-        sawData = true;
         const p = line.slice(5).trim();
         if (p === "[DONE]") return;
         let j;
@@ -406,20 +525,12 @@ function openaiStream(body, signal, onChunk) {
           finish(e);
         }
       };
-      res.on("data", (d) => {
-        if (head.length < 300) head += d.slice(0, 300 - head.length);
-        buf += d;
-        let i;
-        while ((i = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, i);
-          buf = buf.slice(i + 1);
-          handleLine(line);
-          if (isDone()) return;
-        }
-      });
+      const sink = makeSseSink({ req, finish, isDone, onLine: handleLine });
+      res.setEncoding("utf8");
+      res.on("data", (d) => sink.push(d));
       res.on("end", () => {
-        if (buf.trim()) handleLine(buf);
-        finish(sawData ? void 0 : new Error(head.trim() ? `unexpected API response: ${head.trim()}` : "empty response from API"));
+        const head = sink.end();
+        finish(sink.sawData() ? void 0 : new Error(head.trim() ? `unexpected API response: ${head.trim()}` : "empty response from API"));
       });
       res.on("error", (err) => finish(err));
       res.on("close", () => {
@@ -435,6 +546,7 @@ function chatStream(body, signal, onChunk) {
 }
 var modelsCache = null;
 var modelsCacheUrl = "";
+var MAX_CACHED_MODELS = 400;
 function getModels() {
   const anthropic = isAnthropic();
   const url = anthropic ? anthropicEndpoint().u.href.replace(/\/messages$/, "/models") + "?limit=100" : cfg.baseURL.replace(/\/$/, "") + "/models";
@@ -443,39 +555,60 @@ function getModels() {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const lib = u.protocol === "http:" ? http : https;
+    let done = false;
+    const fail = (e) => {
+      if (done) return;
+      done = true;
+      reject(e);
+    };
     const req = lib.get(u, { headers }, (res) => {
       let b = "";
       res.setEncoding("utf8");
-      res.on("data", (d) => b += d);
-      res.on("error", reject);
+      res.on("data", (d) => {
+        if (b.length > LIMITS.MAX_MODELS_BODY) {
+          req.destroy();
+          fail(new Error("models response too large"));
+          return;
+        }
+        b += d;
+      });
+      res.on("error", fail);
       res.on("end", () => {
+        if (done) return;
         if (res.statusCode >= 400) {
-          reject(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`));
+          fail(new Error(`HTTP ${res.statusCode}: ${b.slice(0, 300)}`));
           return;
         }
         try {
           const parsed = JSON.parse(b);
           if (!Array.isArray(parsed.data)) {
-            reject(new Error("invalid models response"));
+            fail(new Error("invalid models response"));
             return;
           }
-          modelsCache = anthropic ? parsed.data.map((m) => ({ id: m.id, context_length: m.max_input_tokens || 2e5 })) : parsed.data;
+          const list = (anthropic ? parsed.data.map((m) => ({ id: m.id, context_length: m.max_input_tokens || 2e5 })) : parsed.data).slice(0, MAX_CACHED_MODELS).map((m) => ({
+            id: m && String(m.id || ""),
+            context_length: m && Number(m.context_length) || 0,
+            name: m && typeof m.name === "string" ? m.name.slice(0, 200) : void 0
+          })).filter((m) => m.id);
+          modelsCache = list;
           modelsCacheUrl = url;
-          resolve(modelsCache);
+          done = true;
+          resolve(list);
         } catch (e) {
-          reject(e);
+          fail(e);
         }
       });
     });
-    req.on("error", reject);
+    req.on("error", fail);
     req.setTimeout(15e3, () => req.destroy(new Error("timeout")));
   });
 }
 async function ctxLenFor(model) {
-  const fallback = isAnthropic() ? 2e5 : 0;
+  const fallback = isAnthropic() ? 2e5 : LIMITS.DEFAULT_CTX_MAX;
   try {
     const m = (await getModels()).find((x) => x.id === model);
-    return m && m.context_length || fallback;
+    const n = m && m.context_length || fallback;
+    return n > 0 ? Math.min(n, 2e6) : fallback;
   } catch {
     return fallback;
   }
@@ -500,8 +633,29 @@ function completeLine(line, commands) {
   const dir = typed.slice(0, typed.lastIndexOf("/") + 1), base = typed.slice(dir.length);
   try {
     const root = path2.resolve(process.cwd(), (dir || ".").replace(/^~(?=$|\/)/, HOME));
-    const hits = fs2.readdirSync(root, { withFileTypes: true }).filter((e) => e.name.startsWith(base) && (base.startsWith(".") || !e.name.startsWith("."))).map((e) => dir + e.name + (e.isDirectory() ? "/" : "")).sort();
-    return [hits, typed];
+    const hits = [];
+    if (fs2.opendirSync) {
+      const d = fs2.opendirSync(root);
+      try {
+        let e;
+        while (hits.length < 100 && (e = d.readSync())) {
+          if (!e.name.startsWith(base) || !base.startsWith(".") && e.name.startsWith(".")) continue;
+          hits.push(dir + e.name + (e.isDirectory() ? "/" : ""));
+        }
+      } finally {
+        try {
+          d.closeSync();
+        } catch {
+        }
+      }
+    } else {
+      for (const e of fs2.readdirSync(root, { withFileTypes: true })) {
+        if (hits.length >= 100) break;
+        if (!e.name.startsWith(base) || !base.startsWith(".") && e.name.startsWith(".")) continue;
+        hits.push(dir + e.name + (e.isDirectory() ? "/" : ""));
+      }
+    }
+    return [hits.sort(), typed];
   } catch {
     return [[], typed];
   }
@@ -511,7 +665,7 @@ function completeLine(line, commands) {
 import fs3 from "node:fs";
 import path3 from "node:path";
 function newSession() {
-  return { id: Date.now().toString(36), cwd: process.cwd(), title: "", agent: "build", messages: [] };
+  return { id: Date.now().toString(36), cwd: process.cwd(), title: "", agent: "build", messages: [], messageCount: 0 };
 }
 function repairHistory(messages) {
   const out2 = [];
@@ -524,8 +678,9 @@ function repairHistory(messages) {
     }
     const results = /* @__PURE__ */ new Map();
     for (let j = i + 1; j < messages.length && messages[j].role === "tool"; j++) results.set(messages[j].tool_call_id, messages[j]);
-    out2.push({ ...m, tool_calls: m.tool_calls.map((c) => parseToolArgs(c.function.arguments) ? c : { ...c, function: { ...c.function, arguments: "{}" } }) });
-    for (const c of m.tool_calls) out2.push(results.get(c.id) || { role: "tool", tool_call_id: c.id, content: "interrupted: no result" });
+    const calls = m.tool_calls.slice(0, LIMITS.MAX_TOOL_CALLS).map((c) => parseToolArgs(c.function && c.function.arguments) ? c : { ...c, function: { ...c.function, arguments: "{}" } });
+    out2.push(calls.length === m.tool_calls.length && calls.every((c, k) => c === m.tool_calls[k]) ? m : { ...m, tool_calls: calls });
+    for (const c of calls) out2.push(results.get(c.id) || { role: "tool", tool_call_id: c.id, content: "interrupted: no result" });
   }
   return out2;
 }
@@ -536,6 +691,63 @@ function parseToolArgs(raw) {
   } catch {
     return null;
   }
+}
+function msgChars(m) {
+  let n = (m.role || "").length + approxChars(m.content);
+  if (m.tool_calls) for (const c of m.tool_calls) n += (c.id || "").length + approxChars(c.function && c.function.arguments);
+  return n;
+}
+function boundMessage(m) {
+  const max = m.role === "tool" ? LIMITS.MAX_MSG_CHARS : LIMITS.MAX_MSG_CHARS * 3;
+  let out2 = m;
+  if (typeof m.content === "string" && m.content.length > max) out2 = { ...out2, content: boundText(m.content, max) };
+  if (m.tool_calls) {
+    const calls = m.tool_calls.slice(0, LIMITS.MAX_TOOL_CALLS).map((c) => {
+      const args = c.function && c.function.arguments;
+      if (typeof args === "string" && args.length > LIMITS.MAX_TOOL_ARGS) return { ...c, function: { ...c.function, arguments: "{}" } };
+      return c;
+    });
+    out2 = { ...out2, tool_calls: calls };
+  }
+  return out2;
+}
+function trimHistory(messages, { maxMsgs = LIMITS.MAX_HISTORY_MSGS, maxChars = LIMITS.MAX_HISTORY_CHARS } = {}) {
+  if (!Array.isArray(messages) || !messages.length) return messages || [];
+  const bounded = messages.map(boundMessage);
+  const groups = [];
+  for (const m of bounded) {
+    if (m.role === "tool" && groups.length) groups[groups.length - 1].push(m);
+    else groups.push([m]);
+  }
+  const size = (g) => g.reduce((n, m) => n + msgChars(m), 0);
+  let total = groups.reduce((n, g) => n + size(g), 0);
+  let count = bounded.length;
+  let keepFrom = 0;
+  while (keepFrom < groups.length - 1 && (count > maxMsgs || total > maxChars)) {
+    total -= size(groups[keepFrom]);
+    count -= groups[keepFrom].length;
+    keepFrom++;
+  }
+  let kept = groups.slice(keepFrom).reduce((a, g) => a.concat(g), []);
+  for (let i = 0; i < kept.length && total > maxChars; i++) {
+    const m = kept[i];
+    if (m.role === "tool" && typeof m.content === "string" && m.content.length > 1e3) {
+      total -= m.content.length;
+      const shorter = boundText(m.content, 1e3);
+      kept[i] = { ...m, content: shorter };
+      total += shorter.length;
+    }
+  }
+  while (kept.length && kept[0].role === "tool") kept.shift();
+  if (!kept.some((m) => m.role === "user")) kept.unshift({ role: "user", content: "[Earlier conversation trimmed to fit device memory]" });
+  return kept;
+}
+function trimSession() {
+  const s = state.session;
+  if (!s || !Array.isArray(s.messages)) return;
+  const trimmed = trimHistory(s.messages);
+  if (trimmed.length !== s.messages.length || trimmed.some((m, i) => m !== s.messages[i])) s.messages = trimmed;
+  s.messageCount = s.messages.length;
 }
 function atomicPrivateWrite(dest, content) {
   fs3.mkdirSync(path3.dirname(dest), { recursive: true, mode: 448 });
@@ -556,9 +768,10 @@ function atomicPrivateWrite(dest, content) {
     throw e;
   }
 }
-function saveSession() {
-  const s = state.session;
-  if (!s || !s.messages.length) return;
+function saveSession(s = state.session) {
+  if (!s || !Array.isArray(s.messages) || !s.messages.length) return;
+  s.messages = trimHistory(s.messages);
+  s.messageCount = s.messages.length;
   try {
     fs3.mkdirSync(SESS_DIR, { recursive: true, mode: 448 });
     try {
@@ -569,23 +782,91 @@ function saveSession() {
   } catch {
   }
 }
+function readSessionMeta(file) {
+  const full = path3.join(SESS_DIR, file);
+  const st = fs3.statSync(full);
+  const headBuf = Buffer.alloc(8192);
+  const fd = fs3.openSync(full, "r");
+  let head = "";
+  try {
+    head = headBuf.toString("utf8", 0, fs3.readSync(fd, headBuf, 0, headBuf.length, 0));
+  } finally {
+    fs3.closeSync(fd);
+  }
+  const field = (key) => {
+    const m = head.match(new RegExp('"' + key + '":"((?:[^"\\\\]|\\\\.)*)"'));
+    if (!m) return "";
+    try {
+      return JSON.parse('"' + m[1] + '"');
+    } catch {
+      return "";
+    }
+  };
+  const needle = '"role":';
+  let count = 0, pos = 0, carry = "";
+  const chunk = Buffer.alloc(65536);
+  const fd2 = fs3.openSync(full, "r");
+  try {
+    let n;
+    while ((n = fs3.readSync(fd2, chunk, 0, chunk.length, pos)) > 0) {
+      pos += n;
+      const s = carry + chunk.toString("utf8", 0, n);
+      let at = 0;
+      while ((at = s.indexOf(needle, at)) >= 0) {
+        count++;
+        at += needle.length;
+      }
+      carry = s.slice(-(needle.length - 1));
+    }
+  } finally {
+    fs3.closeSync(fd2);
+  }
+  return {
+    id: field("id") || file.replace(/\.json$/, ""),
+    cwd: field("cwd"),
+    title: field("title"),
+    agent: field("agent"),
+    messageCount: count,
+    mtimeMs: st.mtimeMs,
+    file
+  };
+}
 function listSessions(limit = 10) {
   try {
     return fs3.readdirSync(SESS_DIR).filter((f) => f.endsWith(".json")).map((f) => {
       try {
-        return { f, t: fs3.statSync(path3.join(SESS_DIR, f)).mtimeMs };
+        return readSessionMeta(f);
       } catch {
         return null;
       }
-    }).filter(Boolean).sort((a, b) => b.t - a.t).slice(0, limit).map((x) => {
-      try {
-        return JSON.parse(fs3.readFileSync(path3.join(SESS_DIR, x.f), "utf8"));
-      } catch {
-        return null;
-      }
-    }).filter(Boolean);
+    }).filter(Boolean).sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit);
   } catch {
     return [];
+  }
+}
+function findRecentSession(cwd) {
+  try {
+    const files = fs3.readdirSync(SESS_DIR).filter((f) => f.endsWith(".json")).map((f) => ({ f, mtimeMs: fs3.statSync(path3.join(SESS_DIR, f)).mtimeMs })).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const { f } of files.slice(0, 60)) {
+      try {
+        const meta = readSessionMeta(f);
+        if (meta.cwd === cwd) return meta;
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return null;
+}
+function loadSession(id) {
+  try {
+    const s = JSON.parse(fs3.readFileSync(path3.join(SESS_DIR, String(id) + ".json"), "utf8"));
+    if (!s || !Array.isArray(s.messages)) return null;
+    s.messages = trimHistory(s.messages);
+    s.messageCount = s.messages.length;
+    return s;
+  } catch {
+    return null;
   }
 }
 function messageText(value) {
@@ -647,15 +928,26 @@ var DEFAULTS2 = {
   webfetch: { action: "webfetch", resource: (a) => a.url || "" },
   subagent: { action: "subagent", resource: (a) => a.agent || "explore" }
 };
+var WILDCARD_CACHE = /* @__PURE__ */ new Map();
 function wildcard(pattern, value) {
-  let source = "";
-  for (const ch of String(pattern)) {
-    if (ch === "*") source += ".*";
-    else if (ch === "?") source += ".";
-    else source += "\\^$+?.()|[]{}".includes(ch) ? "\\" + ch : ch;
+  let re = WILDCARD_CACHE.get(pattern);
+  if (re === void 0) {
+    let source = "";
+    for (const ch of String(pattern)) {
+      if (ch === "*") source += ".*";
+      else if (ch === "?") source += ".";
+      else source += "\\^$+?.()|[]{}".includes(ch) ? "\\" + ch : ch;
+    }
+    try {
+      re = new RegExp("^" + source + "$", "s");
+    } catch {
+      re = null;
+    }
+    if (WILDCARD_CACHE.size > 500) WILDCARD_CACHE.clear();
+    WILDCARD_CACHE.set(pattern, re);
   }
   try {
-    return new RegExp("^" + source + "$", "s").test(String(value));
+    return re ? re.test(String(value)) : false;
   } catch {
     return false;
   }
@@ -676,7 +968,8 @@ function permissionFor(action, resource = "", fallback = "ask") {
   return matchRules(action, [resource]) || fallback;
 }
 var RANK = { allow: 0, ask: 1, deny: 2 };
-function shellPermission(command2, fallback) {
+function shellPermission(rawCommand, fallback) {
+  const command2 = String(rawCommand || "").slice(0, 2e4);
   const rules = Array.isArray(cfg.permissionRules) ? cfg.permissionRules : [];
   const exact = rules.some((r) => r && r.effect === "allow" && r.resource === command2);
   const whole = matchRules("shell", [command2]);
@@ -743,19 +1036,34 @@ function validatePermissionRule(rule) {
 
 // src/tools.mjs
 var P = (p) => path5.resolve(process.cwd(), String(p).replace(/^~(?=$|\/)/, HOME));
-var cap = (s, n = 2e4) => s.length > n ? s.slice(0, n / 2) + "\n...[truncated]...\n" + s.slice(-n / 2) : s;
+var cap = (s, n = 2e4) => {
+  const str = String(s == null ? "" : s);
+  return str.length > n ? str.slice(0, n / 2) + "\n...[truncated]...\n" + str.slice(-n / 2) : str;
+};
 var isBinary = (buf) => buf.subarray(0, 512).includes(0);
 var undoStack = [];
+var undoBytes = 0;
 function snap(f) {
   const ex = fs5.existsSync(f);
+  let content = null, bytes = 0;
   if (ex) {
     if (fs5.statSync(f).size > 1e6) {
       undoStack.push({ f, skipped: true });
       return;
     }
+    content = fs5.readFileSync(f, "utf8");
+    bytes = Buffer.byteLength(content);
+    if (bytes > 1e6) {
+      undoStack.push({ f, skipped: true });
+      return;
+    }
   }
-  undoStack.push({ f, existed: ex, content: ex ? fs5.readFileSync(f, "utf8") : null, mode: ex ? fs5.statSync(f).mode & 511 : null });
-  if (undoStack.length > 50) undoStack.shift();
+  undoStack.push({ f, existed: ex, content, mode: ex ? fs5.statSync(f).mode & 511 : null });
+  undoBytes += bytes;
+  while ((undoStack.length > LIMITS.MAX_SNAPSHOTS || undoBytes > LIMITS.MAX_SNAPSHOT_BYTES) && undoStack.length > 1) {
+    const old = undoStack.shift();
+    undoBytes -= old.content ? Buffer.byteLength(old.content) : 0;
+  }
 }
 function writeAtomic(f, content, mode) {
   const tmp = `${f}.${process.pid}.${Date.now()}.tmp`;
@@ -774,6 +1082,7 @@ function writeAtomic(f, content, mode) {
 function undo() {
   const s = undoStack.pop();
   if (!s) return null;
+  if (s.content) undoBytes = Math.max(0, undoBytes - Buffer.byteLength(s.content));
   if (s.skipped) throw new Error(`cannot undo ${path5.relative(process.cwd(), s.f) || s.f}: it was over 1 MB, no snapshot kept`);
   if (s.existed) writeAtomic(s.f, s.content, s.mode);
   else {
@@ -796,7 +1105,13 @@ function expandMentions(text) {
   const att = [];
   let extra = "";
   const seen = /* @__PURE__ */ new Set();
-  for (const m of text.matchAll(/(?:^|\s)@([\w.\/~-]+)/g)) {
+  let attachedChars = 0;
+  const MAX_ATTACHED = 12e4, MAX_FILES = 8;
+  for (const m of String(text || "").matchAll(/(?:^|\s)@([\w.\/~-]+)/g)) {
+    if (att.length >= MAX_FILES || attachedChars >= MAX_ATTACHED) {
+      att.push(`${m[1]} (skipped: attachment limit)`);
+      continue;
+    }
     const p = P(m[1]);
     if (seen.has(p)) continue;
     seen.add(p);
@@ -808,13 +1123,14 @@ function expandMentions(text) {
           att.push(`${m[1]} (skipped binary)`);
           continue;
         }
-        const c = raw.toString("utf8");
+        const c = boundText(raw.toString("utf8"), 6e4);
         att.push(`${m[1]} (${c.split("\n").length} lines)`);
         extra += `
 
 <file path="${m[1]}">
 ${c}
 </file>`;
+        attachedChars += c.length;
       }
     } catch {
     }
@@ -848,10 +1164,18 @@ function run(cmd, args, signal, timeout = 120) {
     }
     let done = false;
     const p = spawn(cmd, args, { cwd: process.cwd(), env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
-    let buf = "", timedOut = false, grace = null;
+    let buf = "", timedOut = false, grace = null, killedForMemory = false;
+    const MAX_RUN_BUF = 6e5;
     const add = (d) => {
+      if (buf.length + d.length > MAX_RUN_BUF) {
+        const keep = MAX_RUN_BUF - d.length;
+        if (keep > 0) buf = (buf.slice(0, Math.floor(keep / 2)) + d + buf.slice(-Math.ceil(keep / 2))).slice(-MAX_RUN_BUF);
+        else buf = d.slice(-MAX_RUN_BUF);
+        killedForMemory = true;
+        kill();
+        return;
+      }
       buf += d;
-      if (buf.length > 2e6) buf = buf.slice(-1e6);
     };
     p.stdout.setEncoding("utf8");
     p.stderr.setEncoding("utf8");
@@ -876,7 +1200,7 @@ function run(cmd, args, signal, timeout = 120) {
       if (signal) signal.removeEventListener("abort", kill);
       res(r);
     };
-    const result = (code) => ({ ok: code === 0 && !timedOut, code, text: cap(buf) + (timedOut ? "\n[timeout]" : "") });
+    const result = (code) => ({ ok: code === 0 && !timedOut, code, text: cap(buf) + (timedOut ? "\n[timeout]" : "") + (killedForMemory ? "\n[output limit exceeded; killed]" : "") });
     const secs = Math.min(3600, Math.max(1, Number(timeout) || 120));
     const t = setTimeout(() => {
       timedOut = true;
@@ -911,8 +1235,8 @@ function globRe(g) {
   }
   return new RegExp("^" + r + "$");
 }
-function walk(root, re, acc, rel = "", max = 300) {
-  if (acc.length >= max) return;
+function walk(root, re, acc, rel = "", max = 300, depth = 0) {
+  if (acc.length >= max || depth > 24) return;
   let ents;
   try {
     ents = fs5.readdirSync(path5.join(root, rel), { withFileTypes: true });
@@ -923,15 +1247,58 @@ function walk(root, re, acc, rel = "", max = 300) {
     if (acc.length >= max) return;
     if (e.name === ".git" || e.name === "node_modules") continue;
     const r = rel ? rel + "/" + e.name : e.name;
-    if (e.isDirectory()) walk(root, re, acc, r, max);
+    if (e.isDirectory()) walk(root, re, acc, r, max, depth + 1);
     else if (re.test(r)) acc.push(r);
   }
 }
+function listDir(f, max = 500) {
+  if (fs5.opendirSync) {
+    const names2 = [];
+    let dir;
+    try {
+      dir = fs5.opendirSync(f);
+    } catch (e) {
+      return { names: names2, error: e };
+    }
+    try {
+      let ent;
+      while (names2.length < max && (ent = dir.readSync())) names2.push(ent.name + (ent.isDirectory() ? "/" : ""));
+    } finally {
+      try {
+        dir.closeSync();
+      } catch {
+      }
+    }
+    return { names: names2, truncated: names2.length >= max };
+  }
+  const names = fs5.readdirSync(f, { withFileTypes: true }).slice(0, max).map((e) => e.name + (e.isDirectory() ? "/" : ""));
+  return { names, truncated: names.length >= max };
+}
+function readLines(raw, off, lim, maxChars = 3e4) {
+  let lineStart = 0, total = 0, text = "", emitted = 0, readEnd = false;
+  for (let i = 0; i <= raw.length; i++) {
+    if (i < raw.length && raw[i] !== 10) continue;
+    if (i < raw.length || i > lineStart) total++;
+    if (total >= off && emitted < lim && !readEnd) {
+      const add = (text ? "\n" : "") + String(total).padStart(5) + "	" + raw.toString("utf8", lineStart, i);
+      if (text.length + add.length > maxChars) {
+        readEnd = true;
+        text += "\n...[output truncated]";
+      } else {
+        text += add;
+        emitted++;
+      }
+    }
+    lineStart = i + 1;
+  }
+  return { text, total, end: off - 1 + emitted, readEnd };
+}
 function searchFiles(files, { relFor, re, signal }) {
   const hits = [];
+  let chars = 0;
   for (const f of files) {
     if (signal && signal.aborted) break;
-    if (hits.length >= 200) break;
+    if (hits.length >= 200 || chars >= 6e4) break;
     let raw;
     try {
       const fst = fs5.statSync(f);
@@ -945,16 +1312,26 @@ function searchFiles(files, { relFor, re, signal }) {
     const rel = relFor(f);
     for (let i = 0; i < lines.length; i++) {
       if (re.test(lines[i])) {
-        hits.push(`${rel}:${i + 1}:${lines[i]}`);
-        if (hits.length >= 200) break;
+        const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
+        hits.push(hit);
+        chars += hit.length;
+        if (hits.length >= 200 || chars >= 6e4) break;
       }
     }
   }
   if (hits.length >= 200) hits.push("[stopped at 200 matches; narrow the pattern or path]");
+  else if (chars >= 6e4) hits.push("[stopped at output limit; narrow the pattern or path]");
   return hits.length ? hits.join("\n") : "no matches";
 }
 function pureGrep(pattern, targetPath, include, signal) {
-  const re = new RegExp(pattern, "i");
+  if (typeof pattern !== "string") return "Error: pattern must be a string";
+  if (pattern.length > 500) return "Error: pattern too long (max 500 characters)";
+  let re;
+  try {
+    re = new RegExp(pattern, "i");
+  } catch (e) {
+    return "Error: invalid regex: " + e.message;
+  }
   const base = P(targetPath || ".");
   const incRe = include ? globRe(include) : null;
   const files = [];
@@ -993,11 +1370,11 @@ function fetchText(url, depth = 0, signal = null) {
       reject(new Error("unsupported protocol: " + u.protocol));
       return;
     }
-    const lib = u.protocol === "http:" ? http2 : https2;
-    const req = lib.get(u, { headers: { "User-Agent": `ishcode/${VERSION}`, Accept: "text/html,text/plain,*/*" } });
+    const req = libGet(u);
     const { finish, cleanup } = wire(req, {
       signal,
       timeoutMs: 2e4,
+      maxMs: 6e4,
       settle: (err, val) => err ? reject(err) : resolve(val)
     });
     req.on("error", (err) => finish(err));
@@ -1008,20 +1385,27 @@ function fetchText(url, depth = 0, signal = null) {
         resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
         return;
       }
-      let b = "";
+      let b = "", truncated = false;
       res.setEncoding("utf8");
+      const limit = LIMITS.MAX_WEB_BODY;
       res.on("data", (d) => {
-        b += d;
-        if (b.length > 2e6) {
-          const body = b.slice(0, 2e6);
+        if (b.length + d.length > limit) {
+          b += d.slice(0, Math.max(0, limit - b.length));
+          truncated = true;
           res.destroy();
-          finish(null, { status: res.statusCode, body });
+          finish(null, { status: res.statusCode, body: b });
+          return;
         }
+        b += d;
       });
-      res.on("end", () => finish(null, { status: res.statusCode, body: b }));
+      res.on("end", () => finish(null, { status: res.statusCode, body: b, truncated }));
       res.on("error", (err) => finish(err));
     });
   });
+}
+function libGet(u) {
+  const lib = u.protocol === "http:" ? http2 : https2;
+  return lib.get(u, { headers: { "User-Agent": `ishcode/${VERSION}`, Accept: "text/html,text/plain,*/*" } });
 }
 var htmlText = (b) => /<html|<body|<!doctype/i.test(b) ? b.replace(/<(script|style)[\s\S]*?<\/\1>/gi, "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim() : b;
 async function execTool(name, a, signal) {
@@ -1035,19 +1419,19 @@ async function execTool(name, a, signal) {
       case "read": {
         const f = P(a.path);
         const st = fs5.statSync(f);
-        if (st.isDirectory()) return { ok: true, text: cap(fs5.readdirSync(f, { withFileTypes: true }).map((e) => e.name + (e.isDirectory() ? "/" : "")).join("\n"), 3e4) };
+        if (st.isDirectory()) {
+          const d = listDir(f);
+          return { ok: true, text: cap(d.names.join("\n"), 3e4) + (d.truncated ? "\n[only the first 500 entries were listed]" : "") };
+        }
         if (st.size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use a smaller range or shell tools" };
         const raw = fs5.readFileSync(f);
         if (isBinary(raw)) return { ok: false, text: "Error: refusing to display a binary file" };
         const off = Math.max(1, Math.floor(Number(a.offset) || 1));
         const lim = Math.min(5e3, Math.max(1, Math.floor(Number(a.limit) || 2e3)));
-        const all = raw.toString("utf8").split("\n");
-        const total = all[all.length - 1] === "" ? all.length - 1 : all.length;
-        const lines = all.slice(off - 1, off - 1 + lim);
-        const end = off - 1 + lines.length;
-        const more = end < total ? `
-[lines ${off}-${end} of ${total}; use offset ${end + 1} for more]` : "";
-        return { ok: true, text: cap(lines.map((l, i) => `${String(off + i).padStart(5)}	${l}`).join("\n"), 3e4) + more };
+        const r = readLines(raw, off, lim);
+        const more = r.end < r.total ? `
+[lines ${off}-${r.end} of ${r.total}; use offset ${r.end + 1} for more]` : "";
+        return { ok: true, text: r.text + more };
       }
       case "write": {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
@@ -1062,7 +1446,7 @@ async function execTool(name, a, signal) {
         snap(f);
         fs5.mkdirSync(path5.dirname(f), { recursive: true });
         writeAtomic(f, a.content, mode);
-        return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(old, a.content) : { del: [], add: a.content.split("\n"), at: 1, isNew: true } };
+        return { ok: true, text: `wrote ${Buffer.byteLength(a.content)} bytes to ${a.path}`, diff: had ? lineDiff(boundText(old, 1e5), boundText(a.content, 1e5)) : { del: [], add: boundText(a.content, 2e4).split("\n"), at: 1, isNew: true } };
       }
       case "edit": {
         if (signal && signal.aborted) return { ok: false, text: "[aborted]" };
@@ -1080,7 +1464,7 @@ async function execTool(name, a, signal) {
         const mode = fs5.statSync(f).mode & 511;
         snap(f);
         writeAtomic(f, updated, mode);
-        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? "s" : ""})`, diff: lineDiff(t, updated) };
+        return { ok: true, text: `edited ${a.path} (${n} replacement${n > 1 ? "s" : ""})`, diff: lineDiff(boundText(t, 1e5), boundText(updated, 1e5)) };
       }
       case "glob": {
         const acc = [];
@@ -1093,7 +1477,7 @@ async function execTool(name, a, signal) {
       case "webfetch": {
         const r = await fetchText(a.url, 0, signal);
         return { ok: r.status < 400, text: cap(`[${r.status}]
-` + htmlText(r.body), 15e3) };
+` + htmlText(r.body), 15e3) + (r.truncated ? "\n[page truncated]" : "") };
       }
       default:
         return { ok: false, text: "Error: unknown tool " + name };
@@ -1159,6 +1543,7 @@ var StdioClient = class {
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk) => {
       this.stderr = (this.stderr + chunk).slice(-4e3);
+      if (this.stderr.length > 8e3) this.stderr = this.stderr.slice(-4e3);
     });
     this.child.on("error", (error) => this.failAll(error));
     this.child.on("close", (code) => {
@@ -1167,18 +1552,24 @@ var StdioClient = class {
     });
   }
   onData(chunk) {
-    this.buffer += chunk;
-    if (this.buffer.length > 2e6) {
+    if (this.buffer.length + chunk.length > LIMITS.MAX_MCP_BUF) {
       this.buffer = "";
       this.failAll(new Error(`MCP server ${this.name} sent too much buffered output`));
       this.child.kill();
       return;
     }
+    this.buffer += chunk;
     let at;
     while ((at = this.buffer.indexOf("\n")) >= 0) {
       const line = this.buffer.slice(0, at).trim();
       this.buffer = this.buffer.slice(at + 1);
       if (!line) continue;
+      if (line.length > LIMITS.MAX_MCP_BUF) {
+        this.buffer = "";
+        this.failAll(new Error(`MCP server ${this.name} sent an oversized line`));
+        this.child.kill();
+        return;
+      }
       let message;
       try {
         message = JSON.parse(line);
@@ -1190,8 +1581,13 @@ var StdioClient = class {
       if (!waiter) continue;
       clearTimeout(waiter.timer);
       this.pending.delete(String(message.id));
-      if (message.error) waiter.reject(new Error(message.error.message || JSON.stringify(message.error)));
+      if (message.error) waiter.reject(new Error(message.error.message || boundText(JSON.stringify(message.error), 300)));
       else waiter.resolve(message.result || {});
+    }
+    if (this.buffer.length > LIMITS.MAX_MCP_BUF) {
+      this.buffer = "";
+      this.failAll(new Error(`MCP server ${this.name} sent too much buffered output`));
+      this.child.kill();
     }
   }
   failAll(error) {
@@ -1302,7 +1698,13 @@ var StdioClient = class {
 };
 function normalizeSchema(schema) {
   if (!schema || typeof schema !== "object" || Array.isArray(schema)) return { type: "object", properties: {} };
-  const result = JSON.parse(JSON.stringify(schema));
+  let result;
+  try {
+    result = JSON.parse(JSON.stringify(schema));
+  } catch {
+    return { type: "object", properties: {} };
+  }
+  if (JSON.stringify(result).length > LIMITS.MAX_MCP_SCHEMA) return { type: "object", properties: {} };
   if (!result.type) result.type = "object";
   if (result.type === "object" && (!result.properties || typeof result.properties !== "object")) result.properties = {};
   return result;
@@ -1374,7 +1776,13 @@ async function callMcpTool(name, args, signal) {
   if (!info) return { ok: false, text: "Error: MCP tool is no longer available; run /mcp reload" };
   try {
     const result = await info.client.request("tools/call", { name: info.toolName, arguments: args || {} }, signal);
-    const text = (result.content || []).map((block) => block && block.type === "text" ? block.text : `[${block && block.type || "content"} result omitted]`).join("\n");
+    const blocks = Array.isArray(result.content) ? result.content.slice(0, 100) : [];
+    let text = "";
+    for (const block of blocks) {
+      if (text.length >= 3e4) break;
+      const part = block && block.type === "text" ? String(block.text || "").slice(0, 3e4) : `[${block && block.type || "content"} result omitted]`;
+      text += (text ? "\n" : "") + part;
+    }
     const bounded = text.length > 3e4 ? text.slice(0, 3e4) + "\n...[MCP output truncated]" : text;
     return { ok: !result.isError, text: bounded || "(no text output)" };
   } catch (error) {
@@ -1397,16 +1805,29 @@ process.once("exit", () => closeMcp(true));
 
 // src/agent.mjs
 var ask = (q, signal) => new Promise((resolve, reject) => {
+  if (!state.rl) {
+    reject(new Error("interactive input unavailable"));
+    return;
+  }
   if (signal && signal.aborted) {
     reject(new Error("aborted"));
     return;
   }
-  const onAbort = () => reject(new Error("aborted"));
-  if (signal) signal.addEventListener("abort", onAbort, { once: true });
-  state.rl.question(q, { signal }, (ans) => {
+  let settled = false;
+  const done = (err, ans) => {
+    if (settled) return;
+    settled = true;
     if (signal) signal.removeEventListener("abort", onAbort);
-    resolve(ans);
-  });
+    err ? reject(err) : resolve(ans);
+  };
+  const onAbort = () => done(new Error("aborted"));
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const opts = process.versions.node.split(".")[0] >= 17 ? { signal } : void 0;
+    state.rl.question(q, opts, (ans) => done(null, ans));
+  } catch (e) {
+    done(e);
+  }
 });
 var abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal && signal.aborted) {
@@ -1424,34 +1845,87 @@ var abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal) signal.addEventListener("abort", onAbort, { once: true });
 });
 function recordToolOutput(name, label, ok, text, diff) {
-  const entry = { name, label, ok, text: (text || "").slice(0, 2e4), diff: diff || null, at: Date.now() };
+  const entry = {
+    name,
+    label,
+    ok,
+    text: (text || "").slice(0, 2e4),
+    diff: diff ? {
+      isNew: !!diff.isNew,
+      at: diff.at,
+      del: (diff.del || []).slice(0, 400).map((l) => String(l).slice(0, 500)),
+      add: (diff.add || []).slice(0, 400).map((l) => String(l).slice(0, 500))
+    } : null,
+    at: Date.now()
+  };
   state.toolOutputs.unshift(entry);
   if (state.toolOutputs.length > 20) state.toolOutputs.length = 20;
   return 1;
+}
+function readHead(file, max) {
+  let fd;
+  try {
+    fd = fs7.openSync(file, "r");
+    const b = Buffer.alloc(max);
+    return b.toString("utf8", 0, fs7.readSync(fd, b, 0, max, 0));
+  } catch {
+    return "";
+  } finally {
+    if (fd != null) {
+      try {
+        fs7.closeSync(fd);
+      } catch {
+      }
+    }
+  }
 }
 function system() {
   const agent = state.session && state.session.agent || "build";
   const role = agent === "plan" ? "You are in Plan mode. Inspect the project and produce a concise, actionable implementation plan. You are read-only: do not claim to make edits or run commands that modify files." : agent === "explore" ? "You are in Explore mode. Search and read the project to answer the question accurately. Stay read-only and report relevant paths and findings." : "You are in Build mode. Implement the requested change, verify it, and report what changed. For independent codebase analysis, you may delegate a focused read-only task to a Plan or Explore subagent.";
   let s = `You are ishcode, a terse terminal coding agent. ${role} You run inside iSH (Alpine Linux, i686, emulated, slow, little RAM) on an iPhone, and the user types on a phone keyboard, so keep replies short and action-oriented. Use tools to inspect and change files instead of guessing. Prefer small targeted commands (busybox userland; avoid heavy builds or installs unless asked). Read a file before editing it. Never dump large outputs. Working directory: ${process.cwd()}. Date: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.`;
   for (const f of ["AGENTS.md", "CLAUDE.md"]) {
-    try {
+    const text = readHead(f, 8e3);
+    if (text) {
       s += `
 
 # ${f}
-` + fs7.readFileSync(f, "utf8").slice(0, 8e3);
+` + text;
       break;
-    } catch {
     }
   }
   return s;
 }
 function buildMessages() {
-  const m = repairHistory(state.session.messages);
-  const n = m.length;
-  return m.map((x, i) => x.role === "tool" && i < n - 8 && typeof x.content === "string" && x.content.length > 1500 ? { ...x, content: x.content.slice(0, 1500) + "\n...[old output trimmed]" } : x);
+  const m = repairHistory(trimHistory(state.session.messages));
+  const sys = { role: "system", content: system() };
+  const budget = LIMITS.MAX_REQUEST_CHARS - sys.content.length;
+  let used = 0;
+  for (const x of m) used += (x.role || "").length + (typeof x.content === "string" ? x.content.length : 0) + (x.tool_calls ? x.tool_calls.reduce((n, t) => n + (t.function && t.function.arguments || "").length, 0) : 0);
+  const outMsgs = [];
+  for (const x of m) {
+    let item = x;
+    if (x.role === "tool" && typeof x.content === "string" && x.content.length > 1500 && used > budget) {
+      const keep = Math.max(300, Math.min(1500, x.content.length - (used - budget)));
+      const shorter = x.content.slice(0, keep) + "\n...[old output trimmed]";
+      used -= x.content.length - shorter.length;
+      item = { ...x, content: shorter };
+    }
+    outMsgs.push(item);
+  }
+  while (outMsgs.length > 2 && used > budget) {
+    const first = outMsgs.shift();
+    used -= (first.role || "").length + (typeof first.content === "string" ? first.content.length : 0) + (first.tool_calls ? first.tool_calls.reduce((n, t) => n + (t.function && t.function.arguments || "").length, 0) : 0);
+    while (outMsgs.length && outMsgs[0].role === "tool") {
+      const t = outMsgs.shift();
+      used -= (t.role || "").length + (typeof t.content === "string" ? t.content.length : 0);
+    }
+  }
+  if (!outMsgs.some((x) => x.role === "user")) outMsgs.unshift({ role: "user", content: "[Earlier conversation trimmed to fit device memory]" });
+  return [sys, ...outMsgs];
 }
 async function runSubagent(args, signal) {
   if (state.subagentDepth >= 1) return { ok: false, text: "Subagents cannot start nested subagents" };
+  if (memPressure() === "critical") return { ok: false, text: "Subagent unavailable: device memory is low" };
   const task = String(args.task || "").trim();
   if (!task) return { ok: false, text: "Subagent task must not be empty" };
   const agent = args.agent === "plan" ? "plan" : "explore";
@@ -1484,25 +1958,53 @@ async function runSubagent(args, signal) {
   }
 }
 var REQUEST_MARK = "\n\n[Current request, verbatim]\n";
+function shedHistory(targetChars) {
+  const s = state.session;
+  if (!s || !Array.isArray(s.messages) || s.messages.length < 3) return false;
+  const before = s.messages.length;
+  s.messages = trimHistory(s.messages, { maxMsgs: Math.max(4, Math.floor(LIMITS.MAX_HISTORY_MSGS / 2)), maxChars: targetChars });
+  s.messageCount = s.messages.length;
+  return s.messages.length < before;
+}
 async function compact(signal) {
   const m = state.session.messages;
   const users = m.map((x, i) => x.role === "user" ? i : -1).filter((i) => i >= 0);
   let cut = users.length >= 3 ? users[users.length - 2] : users[users.length - 1];
   const steps = m.map((x, i) => x.tool_calls ? i : -1).filter((i) => i > (cut || 0));
   if (steps.length > 2) cut = steps[steps.length - 2];
-  if (cut == null || cut <= 0) return false;
-  const transcript = m.slice(0, cut).map((x) => `[${x.role}] ` + (typeof x.content === "string" ? x.content : "") + (x.tool_calls ? " tool_calls: " + x.tool_calls.map((t) => t.function.name + " " + t.function.arguments).join("; ") : "")).join("\n").slice(-6e4);
+  if (cut == null || cut <= 0) {
+    shedHistory(LIMITS.MAX_HISTORY_CHARS / 2);
+    return false;
+  }
+  let transcript = "", lines = 0;
+  for (let i = cut - 1; i >= 0 && transcript.length < 6e4; i--) {
+    const x = m[i];
+    let part = `[${x.role}] ` + (typeof x.content === "string" ? x.content : "");
+    if (x.tool_calls) part += " tool_calls: " + x.tool_calls.map((t) => t.function.name + " " + t.function.arguments).join("; ");
+    if (part.length > 4e3) part = part.slice(0, 4e3) + "...";
+    if (transcript.length + part.length > 6e4) part = part.slice(0, 6e4 - transcript.length);
+    transcript = part + "\n" + transcript;
+    lines++;
+  }
   let summary = "";
-  await chatStream({ model: cfg.model, stream: true, messages: [
-    { role: "system", content: "Summarize this coding-session transcript for your own future context. Keep goals, decisions, files touched, commands run, current state and open TODOs. Dense, under 400 words." },
-    { role: "user", content: transcript }
-  ] }, signal, (j) => {
-    if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
-    const d = j.choices && j.choices[0] && j.choices[0].delta;
-    if (d && d.content) summary += d.content;
-  });
+  try {
+    await chatStream({ model: cfg.model, stream: true, messages: [
+      { role: "system", content: "Summarize this coding-session transcript for your own future context. Keep goals, decisions, files touched, commands run, current state and open TODOs. Dense, under 400 words." },
+      { role: "user", content: transcript }
+    ] }, signal, (j) => {
+      if (j.error) throw new Error(j.error.message || boundText(JSON.stringify(j.error), 300));
+      const d = j.choices && j.choices[0] && j.choices[0].delta;
+      if (d && typeof d.content === "string") summary += d.content;
+      if (summary.length > 12e3) summary = boundText(summary, 8e3);
+    });
+  } catch (e) {
+    if (e.message === "aborted") throw e;
+    shedHistory(LIMITS.MAX_HISTORY_CHARS / 2);
+    return false;
+  }
   if (!summary.trim()) return false;
-  const head = { role: "user", content: "[Summary of earlier conversation]\n" + summary.trim() };
+  summary = boundText(summary.trim(), 8e3);
+  const head = { role: "user", content: "[Summary of earlier conversation]\n" + summary };
   const tail = m.slice(cut);
   if (tail[0].role === "user") state.session.messages = [head, { role: "assistant", content: "Got it. Continuing." }, ...tail];
   else {
@@ -1513,22 +2015,23 @@ async function compact(signal) {
     }
     state.session.messages = [head, ...tail];
   }
+  trimSession();
   state.lastCtx = 0;
   return true;
 }
 function approvalPreview(name, a, label) {
   const lines = (value, mark) => {
-    const all = String(value == null ? "" : value).split("\n");
-    const shown = all.slice(0, 12).map((l) => mark + l);
+    const all = String(value == null ? "" : value).slice(0, 2e4).split("\n");
+    const shown = all.slice(0, 12).map((l) => mark + l.slice(0, 300));
     if (all.length > 12) shown.push(`${mark}... +${all.length - 12} more lines`);
     return shown.join("\n");
   };
   let text = "";
-  if (name === "bash") text = String(a.command || "") === label ? "" : String(a.command || "");
+  if (name === "bash") text = String(a.command || "").slice(0, 1e4) === label ? "" : String(a.command || "").slice(0, 1e4);
   else if (name === "write") text = lines(a.content, "+ ");
   else if (name === "edit") text = lines(a.old_string, "- ") + "\n" + lines(a.new_string, "+ ") + (a.replace_all ? "\n(all matches)" : "");
-  else if (name === "subagent") text = String(a.task || "");
-  else if (name.startsWith("mcp_")) text = JSON.stringify(a, null, 2);
+  else if (name === "subagent") text = String(a.task || "").slice(0, 1e4);
+  else if (name.startsWith("mcp_")) text = JSON.stringify(boundText(JSON.stringify(a), 1e4));
   else if (toolLabel(name, a) !== label) text = toolLabel(name, a);
   return safeTerminal(cap(text, 3e3));
 }
@@ -1536,7 +2039,8 @@ async function runTurn(signal) {
   const t0 = Date.now();
   const mdSt = { fence: false };
   for (let step = 0; step < 40; step++) {
-    if (state.ctxMax && state.lastCtx > state.ctxMax * cfg.compactAt) {
+    const pressure = memPressure();
+    if (pressure === "critical" || state.ctxMax && state.lastCtx > state.ctxMax * cfg.compactAt || pressure === "high") {
       spinStart("compacting");
       try {
         if (await compact(signal)) {
@@ -1545,9 +2049,19 @@ async function runTurn(signal) {
 `);
         }
       } catch (e) {
+        spinStop();
         if (e.message === "aborted") throw e;
       }
       spinStop();
+      if (memPressure() === "critical") {
+        shedHistory(LIMITS.MAX_HISTORY_CHARS / 3);
+        if (memPressure() === "critical") {
+          out(`
+ ${amber("stopped: device memory is low; try /compact or /new")}
+`);
+          return;
+        }
+      }
     }
     let text = "", pending = "", usage = null, shown = false, cutOff = false;
     const calls = [];
@@ -1556,7 +2070,7 @@ async function runTurn(signal) {
     const mcpTools = agent === "build" ? await getMcpTools() : [];
     const availableTools = toolsForAgent(agent, mcpTools);
     const availableNames = new Set(availableTools.map((t) => t.function.name));
-    const body = { model: cfg.model, messages: [{ role: "system", content: system() }, ...buildMessages()], tools: availableTools, stream: true, usage: { include: true } };
+    const body = { model: cfg.model, messages: buildMessages(), tools: availableTools, stream: true, usage: { include: true } };
     if (cfg.effort) body.reasoning = { effort: cfg.effort };
     const first = () => {
       if (!shown) {
@@ -1569,16 +2083,20 @@ async function runTurn(signal) {
       spinStart();
       try {
         await chatStream(body, signal, (j) => {
-          if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+          if (j.error) throw new Error(j.error.message || boundText(JSON.stringify(j.error), 300));
           if (j.usage) usage = j.usage;
           const choice = j.choices && j.choices[0];
           if (choice && choice.finish_reason === "length") cutOff = true;
           const d = choice && choice.delta;
           if (!d) return;
-          if (d.content) {
+          if (typeof d.content === "string" && d.content) {
             first();
-            text += d.content;
+            if (text.length < LIMITS.MAX_STREAM_TEXT) {
+              const room = LIMITS.MAX_STREAM_TEXT - text.length;
+              text += d.content.length > room ? d.content.slice(0, room) + "\n...[reply truncated]" : d.content;
+            }
             pending += d.content;
+            if (pending.length > 16e3) pending = pending.slice(-8e3);
             let i;
             while ((i = pending.indexOf("\n")) >= 0) {
               out(mdLine(pending.slice(0, i), mdSt) + "\n");
@@ -1587,10 +2105,13 @@ async function runTurn(signal) {
           }
           for (const tc of d.tool_calls || []) {
             const k = tc.index != null ? tc.index : tc.id ? calls.length : Math.max(0, calls.length - 1);
+            if (k < 0 || k >= LIMITS.MAX_TOOL_CALLS) continue;
             const c = calls[k] || (calls[k] = { id: "", name: "", args: "" });
             if (tc.id) c.id = tc.id;
-            if (tc.function && tc.function.name) c.name += tc.function.name;
-            if (tc.function && tc.function.arguments) c.args += tc.function.arguments;
+            if (tc.function && tc.function.name) c.name = (c.name + tc.function.name).slice(0, 120);
+            if (tc.function && typeof tc.function.arguments === "string") {
+              if (c.args.length < LIMITS.MAX_TOOL_ARGS) c.args += tc.function.arguments.slice(0, LIMITS.MAX_TOOL_ARGS - c.args.length);
+            }
           }
         });
         break;
@@ -1599,6 +2120,8 @@ async function runTurn(signal) {
         const transient = /^HTTP (429|5)|^timeout$|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|stream closed prematurely|empty response/.test(e.message);
         if (attempt < 2 && !shown && transient) {
           calls.length = 0;
+          text = "";
+          pending = "";
           usage = null;
           await abortableSleep(2e3 * (attempt + 1), signal);
           continue;
@@ -1609,9 +2132,10 @@ async function runTurn(signal) {
     spinStop();
     if (pending) out(mdLine(pending, mdSt) + "\n");
     if (usage && usage.prompt_tokens) state.lastCtx = usage.prompt_tokens;
-    const real = calls.filter(Boolean);
+    const real = calls.filter(Boolean).slice(0, LIMITS.MAX_TOOL_CALLS);
     if (!real.length) {
       state.session.messages.push({ role: "assistant", content: text });
+      trimSession();
       const dur = (Date.now() - t0) / 1e3, sec = Math.max(0.1, (Date.now() - t1) / 1e3);
       const toks = usage && usage.completion_tokens ? usage.completion_tokens : Math.round(text.length / 4);
       if (cutOff) out(`
@@ -1661,13 +2185,17 @@ async function runTurn(signal) {
       }
       if (!r) {
         spinStart("running");
-        if (c.name === "subagent") r = await runSubagent(a, signal);
-        else if (isMcpTool(c.name)) r = await callMcpTool(c.name, a, signal);
-        else r = await execTool(c.name, a, signal);
-        spinStop();
+        try {
+          if (c.name === "subagent") r = await runSubagent(a, signal);
+          else if (isMcpTool(c.name)) r = await callMcpTool(c.name, a, signal);
+          else r = await execTool(c.name, a, signal);
+        } finally {
+          spinStop();
+        }
+        if (!r || typeof r !== "object") r = { ok: false, text: "Error: tool returned no result" };
       }
       const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
-      const lines = safeTerminal(r.text).split("\n").filter((l) => l.trim());
+      const lines = safeTerminal(String(r.text || "").slice(0, 3e4)).split("\n").filter((l) => l.trim());
       const w = Math.max(10, cols() - 6);
       for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}
 `);
@@ -1688,7 +2216,8 @@ async function runTurn(signal) {
 `);
         }
       }
-      msgs.push({ role: "tool", tool_call_id: id, content: r.text || "(no output)" });
+      msgs.push({ role: "tool", tool_call_id: id, content: boundText(r.text || "(no output)", LIMITS.MAX_MSG_CHARS) });
+      trimSession();
     }
     if (!state.subagentDepth) saveSession();
     if (signal && signal.aborted) throw new Error("aborted");
@@ -1757,6 +2286,19 @@ function isWorktree(pathname, cwd = process.cwd()) {
 
 // src/main.mjs
 var INIT = "Inspect this project (list the structure, read the key files) and write a concise AGENTS.md in the project root covering: what it is, how to build/test/run, layout, and conventions. Keep it under 40 lines.";
+function addTab(session) {
+  saveSession();
+  while (state.tabs.length >= LIMITS.MAX_TABS) {
+    let idx = state.tabs.findIndex((_, i) => i !== state.activeTab);
+    if (idx < 0) break;
+    state.tabs.splice(idx, 1);
+    if (idx < state.activeTab) state.activeTab--;
+  }
+  state.tabs.push(session);
+  state.activeTab = state.tabs.length - 1;
+  state.session = session;
+  state.lastCtx = 0;
+}
 function initTabs() {
   const s = newSession();
   state.tabs = [s];
@@ -1781,7 +2323,8 @@ function switchTab(idx) {
 }
 initTabs();
 async function refreshCtx() {
-  state.ctxMax = Number(process.env.ISHCODE_CTXMAX) || await ctxLenFor(cfg.model);
+  const override = Number(process.env.ISHCODE_CTXMAX);
+  state.ctxMax = override > 0 ? Math.min(2e5, override) : await ctxLenFor(cfg.model);
 }
 function showPrompt() {
   const ctx = state.lastCtx ? "  " + dim(fmtK(state.lastCtx) + (state.ctxMax ? ` (${Math.round(state.lastCtx / state.ctxMax * 100)}%)` : "")) : "";
@@ -1867,12 +2410,12 @@ function printToolOutput(arg) {
  ${amber(safeTerminal(o.name))} ${dim(safeTerminal(o.label || ""))}
 `);
   if (o.diff && !o.diff.isNew) {
-    o.diff.del.forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + " - " + safeTerminal(l))}
+    o.diff.del.slice(0, 400).forEach((l, i) => out(` ${red(String(o.diff.at + i).padStart(4) + " - " + safeTerminal(l))}
 `));
-    o.diff.add.forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + " + " + safeTerminal(l))}
+    o.diff.add.slice(0, 400).forEach((l, i) => out(` ${green(String(o.diff.at + i).padStart(4) + " + " + safeTerminal(l))}
 `));
   }
-  safeTerminal(o.text).split("\n").forEach((l) => out(" " + (o.ok ? dim(l) : red(l)) + "\n"));
+  safeTerminal(String(o.text || "").slice(0, 3e4)).split("\n").forEach((l) => out(" " + (o.ok ? dim(l) : red(l)) + "\n"));
 }
 async function runPalette() {
   out("\n");
@@ -1970,13 +2513,8 @@ var cmdMcp = async (arg, say) => {
   if (!info.servers.length) say(dim("create the servers map in mcp.json, then run /mcp reload"));
 };
 var openWorktreeTab = (target) => {
-  saveSession();
   process.chdir(target);
-  const session = newSession();
-  state.tabs.push(session);
-  state.activeTab = state.tabs.length - 1;
-  state.session = session;
-  state.lastCtx = 0;
+  addTab(newSession());
 };
 var cmdWorktree = async (arg, say, signal) => {
   const [sub = "list", ...parts] = arg.trim().split(/\s+/);
@@ -2036,6 +2574,7 @@ var cmdExport = (arg, say) => {
     format = match[1].toLowerCase();
     destination = destination.slice(match[0].length).trim();
   } else if (/\.json$/i.test(destination)) format = "json";
+  trimSession();
   const file = exportSession(state.session, format, destination || void 0);
   say(`exported ${format} to ${safeTerminal(path7.relative(process.cwd(), file) || file)}`);
 };
@@ -2055,12 +2594,7 @@ var cmdTab = async (arg, say) => {
     return;
   }
   if (arg === "new") {
-    saveSession();
-    const s = newSession();
-    state.tabs.push(s);
-    state.activeTab = state.tabs.length - 1;
-    state.session = s;
-    state.lastCtx = 0;
+    addTab(newSession());
     say(green(`opened tab ${state.activeTab + 1}`));
   } else if (arg === "next") {
     switchTab((state.activeTab + 1) % state.tabs.length);
@@ -2172,15 +2706,20 @@ var cmdNew = (arg, say) => {
   say(dim("new session"));
 };
 var cmdResume = (arg, say) => {
-  const all = listSessions();
+  const all = listSessions(20);
   if (!arg) {
     if (!all.length) say(dim("no saved sessions"));
-    all.forEach((s2, i) => say(`${amber(String(i + 1))} ${safeTerminal(s2.title || "(untitled)")} ${dim("\xB7 " + s2.messages.length + " msgs \xB7 " + safeTerminal(s2.cwd))}`));
+    all.forEach((s2, i) => say(`${amber(String(i + 1))} ${safeTerminal(boundText(s2.title || "(untitled)", 80))} ${dim("\xB7 " + s2.messageCount + " msgs \xB7 " + safeTerminal(s2.cwd))}`));
     return;
   }
-  const s = all[parseInt(arg, 10) - 1];
-  if (!s) {
+  const meta = all[parseInt(arg, 10) - 1];
+  if (!meta) {
     say(red("no such session"));
+    return;
+  }
+  const s = loadSession(meta.id);
+  if (!s) {
+    say(red("session could not be loaded"));
     return;
   }
   saveSession();
@@ -2188,7 +2727,7 @@ var cmdResume = (arg, say) => {
   state.tabs[state.activeTab] = s;
   activateSession(s);
   state.lastCtx = 0;
-  say(`resumed ${green(safeTerminal(s.title || s.id))} ${dim("(" + s.messages.length + " messages)")}`);
+  say(`resumed ${green(safeTerminal(boundText(s.title || s.id, 80)))} ${dim("(" + s.messages.length + " messages)")}`);
 };
 var cmdExit = (arg, say) => {
   saveSession();
@@ -2286,13 +2825,14 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     promptArgs.push(a);
   }
   if (resume) {
-    const last = listSessions(100).find((s) => s.cwd === process.cwd());
+    const lastMeta = findRecentSession(process.cwd());
+    const last = lastMeta && loadSession(lastMeta.id);
     if (last) {
       state.session = last;
       state.tabs = [last];
       activateSession(last);
     }
-    out(last ? ` ${dim("resumed")} ${green(safeTerminal(last.title || last.id))} ${dim(`(${last.messages.length} messages)`)}
+    out(last ? ` ${dim("resumed")} ${green(safeTerminal(boundText(last.title || last.id, 80)))} ${dim(`(${last.messages.length} messages)`)}
 ` : ` ${dim("no saved session for this directory")}
 `);
   }
@@ -2308,8 +2848,9 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
       out("no API key: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY, or run ishcode once to enter it\n");
       process.exit(1);
     }
-    state.session.messages.push({ role: "user", content: promptArgs.join(" ") });
-    state.session.title = state.session.title || promptArgs.join(" ").slice(0, 60);
+    const prompt = boundText(promptArgs.join(" "), LIMITS.MAX_MSG_CHARS);
+    state.session.messages.push({ role: "user", content: prompt });
+    state.session.title = state.session.title || prompt.slice(0, 60);
     saveSession();
     try {
       await runTurn(new AbortController().signal);
@@ -2325,7 +2866,16 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
   }
   let hist = [];
   try {
-    hist = fs9.readFileSync(HIST_FILE, "utf8").split("\n").filter(Boolean).slice(-200).reverse();
+    const st = fs9.statSync(HIST_FILE);
+    const len = Math.min(st.size, LIMITS.MAX_HIST_FILE);
+    const b = Buffer.alloc(len);
+    const fd = fs9.openSync(HIST_FILE, "r");
+    try {
+      fs9.readSync(fd, b, 0, len, st.size - len);
+    } finally {
+      fs9.closeSync(fd);
+    }
+    hist = b.toString("utf8").split("\n").filter((l) => l && l.length <= 1e3).slice(-200).reverse();
   } catch {
   }
   state.rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY, historySize: 200, history: hist, completer: (line) => completeLine(line, Object.keys(COMMANDS)) });
@@ -2374,9 +2924,30 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
     process.exit(0);
   });
   let pend = [], timer = null;
+  const recordHistory = (line) => {
+    if (line.length > 1e3) return;
+    try {
+      fs9.mkdirSync(path7.dirname(HIST_FILE), { recursive: true });
+      fs9.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
+      const st = fs9.statSync(HIST_FILE);
+      if (st.size > LIMITS.MAX_HIST_FILE) {
+        const keep = fs9.readFileSync(HIST_FILE, "utf8").split("\n").filter(Boolean).slice(-150);
+        fs9.writeFileSync(HIST_FILE, keep.join("\n") + "\n", { mode: 384 });
+      }
+    } catch {
+    }
+  };
+  const watchdog = setInterval(() => {
+    if (memPressure() === "critical") {
+      shedHistory(LIMITS.MAX_HISTORY_CHARS / 3);
+      state.toolOutputs.length = Math.min(state.toolOutputs.length, 5);
+    }
+  }, 3e4);
+  if (watchdog.unref) watchdog.unref();
   rl.on("line", (raw) => {
     if (busy) return;
-    pend.push(raw);
+    pend.push(boundText(raw, LIMITS.MAX_MSG_CHARS));
+    if (pend.length > 20) pend.shift();
     clearTimeout(timer);
     timer = setTimeout(flush, 40);
   });
@@ -2404,13 +2975,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
       }
       line = picked;
     }
-    if (!/^\/key(\s|$)/.test(line)) {
-      try {
-        fs9.mkdirSync(path7.dirname(HIST_FILE), { recursive: true });
-        fs9.appendFileSync(HIST_FILE, line.replace(/\n/g, " ") + "\n", { mode: 384 });
-      } catch {
-      }
-    }
+    if (!/^\/key(\s|$)/.test(line)) recordHistory(line);
     let send = line;
     if (line === "/init") send = INIT;
     else if (line === "/retry") {
@@ -2471,7 +3036,7 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
       showPrompt();
       return;
     }
-    panel(line);
+    panel(boundText(line, LIMITS.MAX_TERMINAL_TEXT));
     const m = expandMentions(send);
     m.attached.forEach((x) => out(` ${dim("+ " + x)}
 `));
@@ -2496,4 +3061,22 @@ env: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, ISHCODE_BASE, ISHCODE_PROVIDER
   }
   showPrompt();
 }
+process.on("unhandledRejection", (err) => {
+  try {
+    spinStop();
+    out(`
+ ${red("x " + safeTerminal(String(err && err.message || err)).slice(0, 300))}
+`);
+  } catch {
+  }
+});
+process.on("uncaughtException", (err) => {
+  try {
+    spinStop();
+    out(`
+ ${red("x " + safeTerminal(String(err && err.message || err)).slice(0, 300))}
+`);
+  } catch {
+  }
+});
 main();
