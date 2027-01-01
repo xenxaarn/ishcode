@@ -129,6 +129,10 @@ Then run `/mcp reload`. Configured MCP tools are added to Build mode and require
 }
 ```
 
+Low memory: `NODE_OPTIONS=--max-old-space-size=128` caps the V8 heap, and `ISHCODE_RSSMAX` (bytes) makes ishcode compact as total process memory nears that size.
+
+The agent cannot read or edit `~/.config/ishcode`; change it yourself. `webfetch` asks before fetching unless auto mode or a rule allows it.
+
 Environment overrides: `OPENROUTER_API_KEY`, `ISHCODE_BASE` (any OpenAI-compatible base URL), and `NO_COLOR`. Sessions are stored in `~/.local/share/ishcode/sessions/` with private file permissions. Use `--no-color` to disable colors for one run.
 
 ## Security

@@ -1,0 +1,724 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..6fee772
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,17 @@
++name: ci
++on: [push, pull_request]
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with: { node-version: 22 }
++      - run: npm ci
++      - run: npm test
++      - run: npm run build
++      - run: git diff --exit-code -- dist
++      # node --test needs Node 18+, so Node 14 gets a smoke test of the bundle.
++      - uses: actions/setup-node@v4
++        with: { node-version: 14 }
++      - run: node dist/ishcode.mjs --version
+diff --git a/README.md b/README.md
+index a1ef137..caffe69 100644
+--- a/README.md
++++ b/README.md
+@@ -129,6 +129,10 @@ Then run `/mcp reload`. Configured MCP tools are added to Build mode and require
+ }
+ ```
+ 
++Low memory: `NODE_OPTIONS=--max-old-space-size=128` caps the V8 heap, and `ISHCODE_RSSMAX` (bytes) makes ishcode compact as total process memory nears that size.
++
++The agent cannot read or edit `~/.config/ishcode`; change it yourself. `webfetch` asks before fetching unless auto mode or a rule allows it.
++
+ Environment overrides: `OPENROUTER_API_KEY`, `ISHCODE_BASE` (any OpenAI-compatible base URL), and `NO_COLOR`. Sessions are stored in `~/.local/share/ishcode/sessions/` with private file permissions. Use `--no-color` to disable colors for one run.
+ 
+ ## Security
+diff --git a/dist/ishcode.mjs b/dist/ishcode.mjs
+index 0da3d9b..796fd95 100644
+--- a/dist/ishcode.mjs
++++ b/dist/ishcode.mjs
+@@ -104,7 +104,8 @@ function approxChars(value) {
+   return value == null ? 0 : String(value).length;
+ }
+ function heapUsed() {
+-  return process.memoryUsage().heapUsed;
++  const m = process.memoryUsage();
++  return m.heapUsed + (m.external || 0);
+ }
+ function heapBudget() {
+   let limit = LIMITS.MAX_HEAP_BYTES;
+@@ -118,8 +119,10 @@ function heapBudget() {
+ }
+ function memPressure() {
+   const used = heapUsed(), budget = heapBudget();
+-  if (used > budget * 0.82) return "critical";
+-  if (used > budget * 0.62) return "high";
++  const rssMax = Number(process.env.ISHCODE_RSSMAX);
++  const rss = rssMax > 0 ? process.memoryUsage().rss / rssMax : 0;
++  if (used > budget * 0.82 || rss > 0.92) return "critical";
++  if (used > budget * 0.62 || rss > 0.8) return "high";
+   return "ok";
+ }
+ 
+@@ -911,6 +914,7 @@ import fs7 from "node:fs";
+ // src/tools.mjs
+ import fs5 from "node:fs";
+ import path5 from "node:path";
++import vm from "node:vm";
+ import http2 from "node:http";
+ import https2 from "node:https";
+ import { spawn } from "node:child_process";
+@@ -1002,6 +1006,11 @@ function realResolve(target) {
+     head = up;
+   }
+ }
++function isSecretPath(raw) {
++  const abs = path4.resolve(process.cwd(), String(raw).replace(/^~(?=$|\/)/, HOME));
++  const rel = path4.relative(realResolve(CFG_DIR), realResolve(abs));
++  return rel !== ".." && !rel.startsWith(".." + path4.sep) && !path4.isAbsolute(rel);
++}
+ function pathPermission(action, raw, fallback) {
+   if (!raw) return permissionFor(action, raw, fallback);
+   const abs = path4.resolve(process.cwd(), raw.replace(/^~(?=$|\/)/, HOME));
+@@ -1014,10 +1023,11 @@ function pathPermission(action, raw, fallback) {
+ function toolPermission(name, args = {}, mode = cfg.permission) {
+   const spec = DEFAULTS2[name];
+   if (spec) {
+-    const sensitive = ["bash", "write", "edit", "subagent"].includes(name);
++    const sensitive = ["bash", "write", "edit", "subagent", "webfetch"].includes(name);
+     const fallback = sensitive ? mode === "auto" ? "allow" : "ask" : "allow";
+     const resource = String(spec.resource(args));
+-    if (name === "bash") return shellPermission(resource, fallback);
++    if (name === "bash") return /\.config\/+ishcode/.test(resource) ? "deny" : shellPermission(resource, fallback);
++    if (["read", "write", "edit"].includes(name) && resource && isSecretPath(resource)) return "deny";
+     if (["read", "write", "edit"].includes(name)) return pathPermission(spec.action, resource, fallback);
+     return permissionFor(spec.action, resource, fallback);
+   }
+@@ -1293,7 +1303,14 @@ function readLines(raw, off, lim, maxChars = 3e4) {
+   }
+   return { text, total, end: off - 1 + emitted, readEnd };
+ }
++var matchScript = new vm.Script("out = []; for (let i = 0; i < lines.length && out.length < max; i++) if (re.test(lines[i])) out.push(i);");
++function matchLines(re, lines, max, ms) {
++  const box = { re, lines, max, out: [] };
++  matchScript.runInNewContext(box, { timeout: ms });
++  return box.out;
++}
+ function searchFiles(files, { relFor, re, signal }) {
++  let budget = 5e3;
+   const hits = [];
+   let chars = 0;
+   for (const f of files) {
+@@ -1310,13 +1327,20 @@ function searchFiles(files, { relFor, re, signal }) {
+     if (isBinary(raw)) continue;
+     const lines = raw.toString("utf8").split("\n");
+     const rel = relFor(f);
+-    for (let i = 0; i < lines.length; i++) {
+-      if (re.test(lines[i])) {
+-        const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
+-        hits.push(hit);
+-        chars += hit.length;
+-        if (hits.length >= 200 || chars >= 6e4) break;
+-      }
++    let found;
++    const t0 = Date.now();
++    try {
++      found = matchLines(re, lines, 200 - hits.length, Math.max(1, budget));
++    } catch {
++      hits.push("[search timed out; use a simpler pattern or a narrower path]");
++      break;
++    }
++    budget -= Date.now() - t0;
++    for (const i of found) {
++      const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
++      hits.push(hit);
++      chars += hit.length;
++      if (chars >= 6e4) break;
+     }
+   }
+   if (hits.length >= 200) hits.push("[stopped at 200 matches; narrow the pattern or path]");
+@@ -1346,13 +1370,56 @@ function pureGrep(pattern, targetPath, include, signal) {
+     }
+   }
+   const rules = Array.isArray(cfg.permissionRules) && cfg.permissionRules.length;
+-  const readable = rules ? files.filter((f) => toolPermission("read", { path: f }) === "allow") : files;
++  const readable = files.filter((f) => rules ? toolPermission("read", { path: f }) === "allow" : !isSecretPath(f));
+   let text = searchFiles(readable, { relFor: (f) => st.isFile() ? targetPath || f : path5.relative(base, f), re, signal });
+   if (readable.length < files.length) text += `
+ [${files.length - readable.length} file(s) skipped by read rules]`;
+   if (!st.isFile() && files.length >= 2e3) text += "\n[only the first 2000 files were searched]";
+   return text;
+ }
++function readRange(f, off, lim, maxChars = 3e4) {
++  const fd = fs5.openSync(f, "r");
++  try {
++    const buf = Buffer.alloc(65536);
++    let pos = 0, line = 1, emitted = 0, text = "", parts = [], len = 0, n;
++    const flush = () => {
++      const row = String(line).padStart(5) + "	" + Buffer.concat(parts).toString("utf8");
++      if (text.length + row.length >= maxChars) return false;
++      text += (text ? "\n" : "") + row;
++      emitted++;
++      parts = [];
++      len = 0;
++      return true;
++    };
++    const keep = (a, b) => {
++      if (line < off || len >= maxChars) return;
++      const piece = Buffer.from(buf.slice(a, Math.min(b, a + maxChars - len)));
++      parts.push(piece);
++      len += piece.length;
++    };
++    let full = false;
++    while (!full && emitted < lim && (n = fs5.readSync(fd, buf, 0, buf.length, pos)) > 0) {
++      if (pos === 0 && isBinary(buf.subarray(0, n))) return null;
++      pos += n;
++      let start = 0;
++      for (let i = 0; i < n && emitted < lim; i++) {
++        if (buf[i] !== 10) continue;
++        keep(start, i);
++        start = i + 1;
++        if (line >= off && !flush()) {
++          full = true;
++          break;
++        }
++        line++;
++      }
++      if (!full && emitted < lim) keep(start, n);
++    }
++    if (!full && emitted < lim && len) flush();
++    return { text, end: off - 1 + emitted };
++  } finally {
++    fs5.closeSync(fd);
++  }
++}
+ function fetchText(url, depth = 0, signal = null) {
+   return new Promise((resolve, reject) => {
+     if (signal && signal.aborted) {
+@@ -1382,7 +1449,12 @@ function fetchText(url, depth = 0, signal = null) {
+       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
+         res.resume();
+         cleanup();
+-        resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
++        const next = new URL(res.headers.location, u);
++        if (next.hostname !== u.hostname) {
++          resolve({ status: res.statusCode, body: `Redirects to another host: ${next.href}` });
++          return;
++        }
++        resolve(fetchText(next.href, depth + 1, signal));
+         return;
+       }
+       let b = "", truncated = false;
+@@ -1423,11 +1495,16 @@ async function execTool(name, a, signal) {
+           const d = listDir(f);
+           return { ok: true, text: cap(d.names.join("\n"), 3e4) + (d.truncated ? "\n[only the first 500 entries were listed]" : "") };
+         }
+-        if (st.size > 2e6) return { ok: false, text: "Error: file exceeds 2 MB; use a smaller range or shell tools" };
+-        const raw = fs5.readFileSync(f);
+-        if (isBinary(raw)) return { ok: false, text: "Error: refusing to display a binary file" };
+         const off = Math.max(1, Math.floor(Number(a.offset) || 1));
+         const lim = Math.min(5e3, Math.max(1, Math.floor(Number(a.limit) || 2e3)));
++        if (st.size > 2e6) {
++          const big = readRange(f, off, lim);
++          if (!big) return { ok: false, text: "Error: refusing to display a binary file" };
++          return { ok: true, text: `${big.text}
++[large file: showed lines ${off}-${big.end}; use offset ${big.end + 1} for more]` };
++        }
++        const raw = fs5.readFileSync(f);
++        if (isBinary(raw)) return { ok: false, text: "Error: refusing to display a binary file" };
+         const r = readLines(raw, off, lim);
+         const more = r.end < r.total ? `
+ [lines ${off}-${r.end} of ${r.total}; use offset ${r.end + 1} for more]` : "";
+@@ -2035,6 +2112,55 @@ function approvalPreview(name, a, label) {
+   else if (toolLabel(name, a) !== label) text = toolLabel(name, a);
+   return safeTerminal(cap(text, 3e3));
+ }
++async function authorize(name, a, label, availableNames, agent, signal) {
++  if (!availableNames.has(name)) return { ok: false, text: `Permission denied: ${name} is not available to the ${agent} agent` };
++  let scope = name;
++  if (name === "webfetch") {
++    try {
++      scope += ":" + new URL(a.url).host;
++    } catch {
++      scope += ":" + a.url;
++    }
++  }
++  const grant = `${state.session.id}:${scope}`;
++  const decision = toolPermission(name, a, state.grants.has(grant) ? "auto" : cfg.permission);
++  if (decision === "deny") return { ok: false, text: `Permission denied by policy for ${name}` };
++  if (decision !== "ask") return null;
++  if (!state.rl) return { ok: false, text: "Permission requires interactive approval; configure an allow rule or run interactively" };
++  const preview = approvalPreview(name, a, label);
++  if (preview) preview.split("\n").forEach((l) => process.stdout.write(`   ${l}
++`));
++  const typed = (await ask(` ${amber("allow")} ${amber(name)} ${dim("[Y/n/a=always]")} `, signal)).trim();
++  const ans = typed.toLowerCase();
++  if (ans === "a" || ans === "always") state.grants.add(grant);
++  else if (ans === "n" || ans === "no") return { ok: false, text: "User denied permission" };
++  else if (ans && ans !== "y" && ans !== "yes") return { ok: false, text: `User denied permission and said: ${typed}` };
++  return null;
++}
++function showResult(name, label, r) {
++  const refIdx = recordToolOutput(name, label, r.ok, r.text, r.diff);
++  const lines = safeTerminal(String(r.text || "").slice(0, 3e4)).split("\n").filter((l) => l.trim());
++  const w = Math.max(10, cols() - 6);
++  for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}
++`);
++  if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines \xB7 /out ${refIdx}`)}
++`);
++  if (r.diff) {
++    const d = r.diff;
++    if (d.isNew) out(`   ${green("+" + d.add.length + " lines")}
++`);
++    else {
++      d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + " - " + safeTerminal(l).slice(0, w - 8))}
++`));
++      if (d.del.length > 8) out(`   ${dim("... +" + (d.del.length - 8) + " removed \xB7 /out " + refIdx)}
++`);
++      d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + " + " + safeTerminal(l).slice(0, w - 8))}
++`));
++      if (d.add.length > 8) out(`   ${dim("... +" + (d.add.length - 8) + " added \xB7 /out " + refIdx)}
++`);
++    }
++  }
++}
+ async function runTurn(signal) {
+   const t0 = Date.now();
+   const mdSt = { fence: false };
+@@ -2162,27 +2288,7 @@ async function runTurn(signal) {
+       const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, " ").slice(0, Math.max(10, cols() - c.name.length - 6));
+       out(` ${dim("\u25B8")} ${amber(safeTerminal(c.name))} ${dim(label)}
+ `);
+-      let r;
+-      const grant = `${state.session.id}:${c.name}`;
+-      if (!parsed) r = { ok: false, text: "Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)" };
+-      else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
+-      else {
+-        const decision = toolPermission(c.name, a, state.grants.has(grant) ? "auto" : cfg.permission);
+-        if (decision === "deny") r = { ok: false, text: `Permission denied by policy for ${c.name}` };
+-        else if (decision === "ask") {
+-          if (!state.rl) r = { ok: false, text: "Permission requires interactive approval; configure an allow rule or run interactively" };
+-          else {
+-            const preview = approvalPreview(c.name, a, label);
+-            if (preview) preview.split("\n").forEach((l) => process.stdout.write(`   ${l}
+-`));
+-            const typed = (await ask(` ${amber("allow")} ${amber(c.name)} ${dim("[Y/n/a=always]")} `, signal)).trim();
+-            const ans = typed.toLowerCase();
+-            if (ans === "a" || ans === "always") state.grants.add(grant);
+-            else if (ans === "n" || ans === "no") r = { ok: false, text: "User denied permission" };
+-            else if (ans && ans !== "y" && ans !== "yes") r = { ok: false, text: `User denied permission and said: ${typed}` };
+-          }
+-        }
+-      }
++      let r = parsed ? await authorize(c.name, a, label, availableNames, agent, signal) : { ok: false, text: "Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)" };
+       if (!r) {
+         spinStart("running");
+         try {
+@@ -2194,28 +2300,7 @@ async function runTurn(signal) {
+         }
+         if (!r || typeof r !== "object") r = { ok: false, text: "Error: tool returned no result" };
+       }
+-      const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
+-      const lines = safeTerminal(String(r.text || "").slice(0, 3e4)).split("\n").filter((l) => l.trim());
+-      const w = Math.max(10, cols() - 6);
+-      for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}
+-`);
+-      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines \xB7 /out ${refIdx}`)}
+-`);
+-      if (r.diff) {
+-        const d = r.diff;
+-        if (d.isNew) out(`   ${green("+" + d.add.length + " lines")}
+-`);
+-        else {
+-          d.del.slice(0, 8).forEach((l, i2) => out(`   ${red(String(d.at + i2).padStart(4) + " - " + safeTerminal(l).slice(0, w - 8))}
+-`));
+-          if (d.del.length > 8) out(`   ${dim("... +" + (d.del.length - 8) + " removed \xB7 /out " + refIdx)}
+-`);
+-          d.add.slice(0, 8).forEach((l, i2) => out(`   ${green(String(d.at + i2).padStart(4) + " + " + safeTerminal(l).slice(0, w - 8))}
+-`));
+-          if (d.add.length > 8) out(`   ${dim("... +" + (d.add.length - 8) + " added \xB7 /out " + refIdx)}
+-`);
+-        }
+-      }
++      showResult(c.name, label, r);
+       msgs.push({ role: "tool", tool_call_id: id, content: boundText(r.text || "(no output)", LIMITS.MAX_MSG_CHARS) });
+       trimSession();
+     }
+diff --git a/package-lock.json b/package-lock.json
+index 3294cf0..58a68aa 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "ishcode",
+-  "version": "0.17.0",
++  "version": "0.17.1",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "ishcode",
+-      "version": "0.17.0",
++      "version": "0.17.1",
+       "license": "MIT",
+       "bin": {
+         "ishcode": "dist/ishcode.mjs"
+diff --git a/src/agent.mjs b/src/agent.mjs
+index 0787c46..f3854cf 100644
+--- a/src/agent.mjs
++++ b/src/agent.mjs
+@@ -220,6 +220,47 @@ export function approvalPreview(name, a, label) {
+   return safeTerminal(cap(text, 3000));
+ }
+ 
++// Returns a refusal result, or null when the call may run.
++async function authorize(name, a, label, availableNames, agent, signal) {
++  if (!availableNames.has(name)) return { ok: false, text: `Permission denied: ${name} is not available to the ${agent} agent` };
++  // "Always" for webfetch covers one host, not the whole web.
++  let scope = name;
++  if (name === 'webfetch') { try { scope += ':' + new URL(a.url).host; } catch { scope += ':' + a.url; } }
++  const grant = `${state.session.id}:${scope}`;
++  // A session grant only replaces the default prompt; explicit ask/deny rules still win.
++  const decision = toolPermission(name, a, state.grants.has(grant) ? 'auto' : cfg.permission);
++  if (decision === 'deny') return { ok: false, text: `Permission denied by policy for ${name}` };
++  if (decision !== 'ask') return null;
++  if (!state.rl) return { ok: false, text: 'Permission requires interactive approval; configure an allow rule or run interactively' };
++  const preview = approvalPreview(name, a, label);
++  // Bypasses quiet mode: a subagent's prompt needs its context too.
++  if (preview) preview.split('\n').forEach(l => process.stdout.write(`   ${l}\n`));
++  const typed = (await ask(` ${amber('allow')} ${amber(name)} ${dim('[Y/n/a=always]')} `, signal)).trim();
++  const ans = typed.toLowerCase();
++  if (ans === 'a' || ans === 'always') state.grants.add(grant);
++  else if (ans === 'n' || ans === 'no') return { ok: false, text: 'User denied permission' };
++  else if (ans && ans !== 'y' && ans !== 'yes') return { ok: false, text: `User denied permission and said: ${typed}` };
++  return null;
++}
++
++function showResult(name, label, r) {
++  const refIdx = recordToolOutput(name, label, r.ok, r.text, r.diff);
++  const lines = safeTerminal(String(r.text || '').slice(0, 30000)).split('\n').filter(l => l.trim());
++  const w = Math.max(10, cols() - 6);
++  for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}\n`);
++  if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines · /out ${refIdx}`)}\n`);
++  if (r.diff) {
++    const d = r.diff;
++    if (d.isNew) out(`   ${green('+' + d.add.length + ' lines')}\n`);
++    else {
++      d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + safeTerminal(l).slice(0, w - 8))}\n`));
++      if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed · /out ' + refIdx)}\n`);
++      d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + safeTerminal(l).slice(0, w - 8))}\n`));
++      if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added · /out ' + refIdx)}\n`);
++    }
++  }
++}
++
+ export async function runTurn(signal) {
+   const t0 = Date.now(); const mdSt = { fence: false };
+   for (let step = 0; step < 40; step++) {
+@@ -305,28 +346,9 @@ export async function runTurn(signal) {
+       const parsed = parseToolArgs(c.args), a = parsed || {};
+       const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
+       out(` ${dim('▸')} ${amber(safeTerminal(c.name))} ${dim(label)}\n`);
+-      let r;
+-      const grant = `${state.session.id}:${c.name}`;
+-      if (!parsed) r = { ok: false, text: 'Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)' };
+-      else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
+-      else {
+-        // A session grant only replaces the default prompt; explicit ask/deny rules still win.
+-        const decision = toolPermission(c.name, a, state.grants.has(grant) ? 'auto' : cfg.permission);
+-        if (decision === 'deny') r = { ok: false, text: `Permission denied by policy for ${c.name}` };
+-        else if (decision === 'ask') {
+-          if (!state.rl) r = { ok: false, text: 'Permission requires interactive approval; configure an allow rule or run interactively' };
+-          else {
+-            const preview = approvalPreview(c.name, a, label);
+-            // Bypasses quiet mode: a subagent's prompt needs its context too.
+-            if (preview) preview.split('\n').forEach(l => process.stdout.write(`   ${l}\n`));
+-            const typed = (await ask(` ${amber('allow')} ${amber(c.name)} ${dim('[Y/n/a=always]')} `, signal)).trim();
+-            const ans = typed.toLowerCase();
+-            if (ans === 'a' || ans === 'always') state.grants.add(grant);
+-            else if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
+-            else if (ans && ans !== 'y' && ans !== 'yes') r = { ok: false, text: `User denied permission and said: ${typed}` };
+-          }
+-        }
+-      }
++      let r = parsed
++        ? await authorize(c.name, a, label, availableNames, agent, signal)
++        : { ok: false, text: 'Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)' };
+       if (!r) {
+         spinStart('running');
+         try {
+@@ -336,21 +358,7 @@ export async function runTurn(signal) {
+         } finally { spinStop(); }
+         if (!r || typeof r !== 'object') r = { ok: false, text: 'Error: tool returned no result' };
+       }
+-      const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
+-      const lines = safeTerminal(String(r.text || '').slice(0, 30000)).split('\n').filter(l => l.trim());
+-      const w = Math.max(10, cols() - 6);
+-      for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}\n`);
+-      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines · /out ${refIdx}`)}\n`);
+-      if (r.diff) {
+-        const d = r.diff;
+-        if (d.isNew) out(`   ${green('+' + d.add.length + ' lines')}\n`);
+-        else {
+-          d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + safeTerminal(l).slice(0, w - 8))}\n`));
+-          if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed · /out ' + refIdx)}\n`);
+-          d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + safeTerminal(l).slice(0, w - 8))}\n`));
+-          if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added · /out ' + refIdx)}\n`);
+-        }
+-      }
++      showResult(c.name, label, r);
+       msgs.push({ role: 'tool', tool_call_id: id, content: boundText(r.text || '(no output)', LIMITS.MAX_MSG_CHARS) });
+       trimSession();
+     }
+diff --git a/src/memory.mjs b/src/memory.mjs
+index 7679014..49f12d8 100644
+--- a/src/memory.mjs
++++ b/src/memory.mjs
+@@ -45,8 +45,10 @@ export function approxChars(value) {
+ 
+ import v8 from 'node:v8';
+ 
++// Buffers live outside the V8 heap but use the same scarce RAM.
+ export function heapUsed() {
+-  return process.memoryUsage().heapUsed;
++  const m = process.memoryUsage();
++  return m.heapUsed + (m.external || 0);
+ }
+ 
+ export function heapBudget() {
+@@ -60,7 +62,10 @@ export function heapBudget() {
+ // 'ok' | 'high' | 'critical' — used to trigger compaction before V8 runs out of heap.
+ export function memPressure() {
+   const used = heapUsed(), budget = heapBudget();
+-  if (used > budget * 0.82) return 'critical';
+-  if (used > budget * 0.62) return 'high';
++  // Opt-in total-process cap: RSS rarely shrinks, so there is no safe default.
++  const rssMax = Number(process.env.ISHCODE_RSSMAX);
++  const rss = rssMax > 0 ? process.memoryUsage().rss / rssMax : 0;
++  if (used > budget * 0.82 || rss > 0.92) return 'critical';
++  if (used > budget * 0.62 || rss > 0.8) return 'high';
+   return 'ok';
+ }
+diff --git a/src/permissions.mjs b/src/permissions.mjs
+index d166250..386270e 100644
+--- a/src/permissions.mjs
++++ b/src/permissions.mjs
+@@ -1,6 +1,6 @@
+ import fs from 'node:fs';
+ import path from 'node:path';
+-import { cfg, HOME } from './config.mjs';
++import { cfg, HOME, CFG_DIR } from './config.mjs';
+ 
+ const DEFAULTS = {
+   bash: { action: 'shell', resource: a => a.command || '' },
+@@ -89,6 +89,13 @@ function realResolve(target) {
+   }
+ }
+ 
++// ishcode's own config holds API keys. No rule or mode may open it to the model.
++export function isSecretPath(raw) {
++  const abs = path.resolve(process.cwd(), String(raw).replace(/^~(?=$|\/)/, HOME));
++  const rel = path.relative(realResolve(CFG_DIR), realResolve(abs));
++  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
++}
++
+ function pathPermission(action, raw, fallback) {
+   if (!raw) return permissionFor(action, raw, fallback);
+   const abs = path.resolve(process.cwd(), raw.replace(/^~(?=$|\/)/, HOME));
+@@ -103,10 +110,12 @@ function pathPermission(action, raw, fallback) {
+ export function toolPermission(name, args = {}, mode = cfg.permission) {
+   const spec = DEFAULTS[name];
+   if (spec) {
+-    const sensitive = ['bash', 'write', 'edit', 'subagent'].includes(name);
++    const sensitive = ['bash', 'write', 'edit', 'subagent', 'webfetch'].includes(name);
+     const fallback = sensitive ? (mode === 'auto' ? 'allow' : 'ask') : 'allow';
+     const resource = String(spec.resource(args));
+-    if (name === 'bash') return shellPermission(resource, fallback);
++    // Guard rail only: a shell can spell a path many ways.
++    if (name === 'bash') return /\.config\/+ishcode/.test(resource) ? 'deny' : shellPermission(resource, fallback);
++    if (['read', 'write', 'edit'].includes(name) && resource && isSecretPath(resource)) return 'deny';
+     if (['read', 'write', 'edit'].includes(name)) return pathPermission(spec.action, resource, fallback);
+     return permissionFor(spec.action, resource, fallback);
+   }
+diff --git a/src/tools.mjs b/src/tools.mjs
+index c57fa21..22616a2 100644
+--- a/src/tools.mjs
++++ b/src/tools.mjs
+@@ -1,10 +1,11 @@
+ import fs from 'node:fs';
+ import path from 'node:path';
++import vm from 'node:vm';
+ import http from 'node:http';
+ import https from 'node:https';
+ import { spawn } from 'node:child_process';
+ import { cfg, HOME, VERSION } from './config.mjs';
+-import { toolPermission } from './permissions.mjs';
++import { toolPermission, isSecretPath } from './permissions.mjs';
+ import { wire } from './http.mjs';
+ import { LIMITS, boundText } from './memory.mjs';
+ 
+@@ -199,7 +200,16 @@ function readLines(raw, off, lim, maxChars = 30000) {
+   return { text, total, end: off - 1 + emitted, readEnd };
+ }
+ 
++// A model-written regex can backtrack forever; vm's timeout can interrupt it.
++const matchScript = new vm.Script('out = []; for (let i = 0; i < lines.length && out.length < max; i++) if (re.test(lines[i])) out.push(i);');
++function matchLines(re, lines, max, ms) {
++  const box = { re, lines, max, out: [] };
++  matchScript.runInNewContext(box, { timeout: ms });
++  return box.out;
++}
++
+ function searchFiles(files, { relFor, re, signal }) {
++  let budget = 5000;
+   const hits = [];
+   let chars = 0;
+   for (const f of files) {
+@@ -209,12 +219,15 @@ function searchFiles(files, { relFor, re, signal }) {
+     if (isBinary(raw)) continue;
+     const lines = raw.toString('utf8').split('\n');
+     const rel = relFor(f);
+-    for (let i = 0; i < lines.length; i++) {
+-      if (re.test(lines[i])) {
+-        const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
+-        hits.push(hit); chars += hit.length;
+-        if (hits.length >= 200 || chars >= 60000) break;
+-      }
++    let found;
++    const t0 = Date.now();
++    try { found = matchLines(re, lines, 200 - hits.length, Math.max(1, budget)); }
++    catch { hits.push('[search timed out; use a simpler pattern or a narrower path]'); break; }
++    budget -= Date.now() - t0;
++    for (const i of found) {
++      const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
++      hits.push(hit); chars += hit.length;
++      if (chars >= 60000) break;
+     }
+   }
+   if (hits.length >= 200) hits.push('[stopped at 200 matches; narrow the pattern or path]');
+@@ -241,13 +254,48 @@ function pureGrep(pattern, targetPath, include, signal) {
+   }
+   // Read rules apply to search too, or grep would print what `read` refuses.
+   const rules = Array.isArray(cfg.permissionRules) && cfg.permissionRules.length;
+-  const readable = rules ? files.filter(f => toolPermission('read', { path: f }) === 'allow') : files;
++  const readable = files.filter(f => rules ? toolPermission('read', { path: f }) === 'allow' : !isSecretPath(f));
+   let text = searchFiles(readable, { relFor: f => st.isFile() ? (targetPath || f) : path.relative(base, f), re, signal });
+   if (readable.length < files.length) text += `\n[${files.length - readable.length} file(s) skipped by read rules]`;
+   if (!st.isFile() && files.length >= 2000) text += '\n[only the first 2000 files were searched]';
+   return text;
+ }
+ 
++// Read a line range from a file of any size without loading it whole.
++function readRange(f, off, lim, maxChars = 30000) {
++  const fd = fs.openSync(f, 'r');
++  try {
++    const buf = Buffer.alloc(65536);
++    let pos = 0, line = 1, emitted = 0, text = '', parts = [], len = 0, n;
++    const flush = () => {
++      const row = String(line).padStart(5) + '\t' + Buffer.concat(parts).toString('utf8');
++      if (text.length + row.length >= maxChars) return false;
++      text += (text ? '\n' : '') + row; emitted++; parts = []; len = 0;
++      return true;
++    };
++    const keep = (a, b) => {
++      if (line < off || len >= maxChars) return;
++      const piece = Buffer.from(buf.slice(a, Math.min(b, a + maxChars - len)));
++      parts.push(piece); len += piece.length;
++    };
++    let full = false;
++    while (!full && emitted < lim && (n = fs.readSync(fd, buf, 0, buf.length, pos)) > 0) {
++      if (pos === 0 && isBinary(buf.subarray(0, n))) return null;
++      pos += n;
++      let start = 0;
++      for (let i = 0; i < n && emitted < lim; i++) {
++        if (buf[i] !== 10) continue;
++        keep(start, i); start = i + 1;
++        if (line >= off && !flush()) { full = true; break; }
++        line++;
++      }
++      if (!full && emitted < lim) keep(start, n);
++    }
++    if (!full && emitted < lim && len) flush();
++    return { text, end: off - 1 + emitted };
++  } finally { fs.closeSync(fd); }
++}
++
+ function fetchText(url, depth = 0, signal = null) {
+   return new Promise((resolve, reject) => {
+     if (signal && signal.aborted) { reject(new Error('aborted')); return; }
+@@ -265,7 +313,10 @@ function fetchText(url, depth = 0, signal = null) {
+       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
+         res.resume();
+         cleanup();
+-        resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
++        const next = new URL(res.headers.location, u);
++        // Approval covers one host; another host needs its own request.
++        if (next.hostname !== u.hostname) { resolve({ status: res.statusCode, body: `Redirects to another host: ${next.href}` }); return; }
++        resolve(fetchText(next.href, depth + 1, signal));
+         return;
+       }
+       let b = '', truncated = false; res.setEncoding('utf8');
+@@ -304,11 +355,15 @@ export async function execTool(name, a, signal) {
+           const d = listDir(f);
+           return { ok: true, text: cap(d.names.join('\n'), 30000) + (d.truncated ? '\n[only the first 500 entries were listed]' : '') };
+         }
+-        if (st.size > 2e6) return { ok: false, text: 'Error: file exceeds 2 MB; use a smaller range or shell tools' };
+-        const raw = fs.readFileSync(f);
+-        if (isBinary(raw)) return { ok: false, text: 'Error: refusing to display a binary file' };
+         const off = Math.max(1, Math.floor(Number(a.offset) || 1));
+         const lim = Math.min(5000, Math.max(1, Math.floor(Number(a.limit) || 2000)));
++        if (st.size > 2e6) {
++          const big = readRange(f, off, lim);
++          if (!big) return { ok: false, text: 'Error: refusing to display a binary file' };
++          return { ok: true, text: `${big.text}\n[large file: showed lines ${off}-${big.end}; use offset ${big.end + 1} for more]` };
++        }
++        const raw = fs.readFileSync(f);
++        if (isBinary(raw)) return { ok: false, text: 'Error: refusing to display a binary file' };
+         const r = readLines(raw, off, lim);
+         const more = r.end < r.total ? `\n[lines ${off}-${r.end} of ${r.total}; use offset ${r.end + 1} for more]` : '';
+         return { ok: true, text: r.text + more };
+diff --git a/tests/hardening.test.mjs b/tests/hardening.test.mjs
+new file mode 100644
+index 0000000..1f085b1
+--- /dev/null
++++ b/tests/hardening.test.mjs
+@@ -0,0 +1,36 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { execTool } from '../src/tools.mjs';
++import { toolPermission } from '../src/permissions.mjs';
++import { CFG_FILE } from '../src/config.mjs';
++
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ish-hard-'));
++test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
++
++test('config is off limits and webfetch asks', () => {
++  for (const mode of ['ask', 'auto']) {
++    assert.equal(toolPermission('read', { path: CFG_FILE }, mode), 'deny');
++    assert.equal(toolPermission('bash', { command: 'cat ~/.config/ishcode/config.json' }, mode), 'deny');
++  }
++  assert.equal(toolPermission('webfetch', { url: 'https://example.com' }, 'ask'), 'ask');
++});
++
++test('catastrophic regex times out', async () => {
++  const f = path.join(dir, 'a.txt');
++  fs.writeFileSync(f, 'a'.repeat(40) + '!');
++  const r = await execTool('grep', { pattern: '^(a+)+$', path: f });
++  assert.match(r.text, /timed out/);
++});
++
++test('reads a range from a file over 2 MB', async () => {
++  const f = path.join(dir, 'big.txt');
++  fs.writeFileSync(f, Array.from({ length: 200000 }, (_, i) => `line ${i + 1} é`).join('\n'));
++  const r = await execTool('read', { path: f, offset: 150000, limit: 2 });
++  assert.match(r.text, /150000\tline 150000 é\n150001\tline 150001 é\n/);
++  assert.doesNotMatch(r.text, /line 150002/);
++  const last = await execTool('read', { path: f, offset: 200000 });
++  assert.match(last.text, /line 200000 é/);
++});

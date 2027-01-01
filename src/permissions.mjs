@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { cfg, HOME } from './config.mjs';
+import { cfg, HOME, CFG_DIR } from './config.mjs';
 
 const DEFAULTS = {
   bash: { action: 'shell', resource: a => a.command || '' },
@@ -89,6 +89,13 @@ function realResolve(target) {
   }
 }
 
+// ishcode's own config holds API keys. No rule or mode may open it to the model.
+export function isSecretPath(raw) {
+  const abs = path.resolve(process.cwd(), String(raw).replace(/^~(?=$|\/)/, HOME));
+  const rel = path.relative(realResolve(CFG_DIR), realResolve(abs));
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
 function pathPermission(action, raw, fallback) {
   if (!raw) return permissionFor(action, raw, fallback);
   const abs = path.resolve(process.cwd(), raw.replace(/^~(?=$|\/)/, HOME));
@@ -103,10 +110,12 @@ function pathPermission(action, raw, fallback) {
 export function toolPermission(name, args = {}, mode = cfg.permission) {
   const spec = DEFAULTS[name];
   if (spec) {
-    const sensitive = ['bash', 'write', 'edit', 'subagent'].includes(name);
+    const sensitive = ['bash', 'write', 'edit', 'subagent', 'webfetch'].includes(name);
     const fallback = sensitive ? (mode === 'auto' ? 'allow' : 'ask') : 'allow';
     const resource = String(spec.resource(args));
-    if (name === 'bash') return shellPermission(resource, fallback);
+    // Guard rail only: a shell can spell a path many ways.
+    if (name === 'bash') return /\.config\/+ishcode/.test(resource) ? 'deny' : shellPermission(resource, fallback);
+    if (['read', 'write', 'edit'].includes(name) && resource && isSecretPath(resource)) return 'deny';
     if (['read', 'write', 'edit'].includes(name)) return pathPermission(spec.action, resource, fallback);
     return permissionFor(spec.action, resource, fallback);
   }

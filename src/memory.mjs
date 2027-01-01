@@ -45,8 +45,10 @@ export function approxChars(value) {
 
 import v8 from 'node:v8';
 
+// Buffers live outside the V8 heap but use the same scarce RAM.
 export function heapUsed() {
-  return process.memoryUsage().heapUsed;
+  const m = process.memoryUsage();
+  return m.heapUsed + (m.external || 0);
 }
 
 export function heapBudget() {
@@ -60,7 +62,10 @@ export function heapBudget() {
 // 'ok' | 'high' | 'critical' — used to trigger compaction before V8 runs out of heap.
 export function memPressure() {
   const used = heapUsed(), budget = heapBudget();
-  if (used > budget * 0.82) return 'critical';
-  if (used > budget * 0.62) return 'high';
+  // Opt-in total-process cap: RSS rarely shrinks, so there is no safe default.
+  const rssMax = Number(process.env.ISHCODE_RSSMAX);
+  const rss = rssMax > 0 ? process.memoryUsage().rss / rssMax : 0;
+  if (used > budget * 0.82 || rss > 0.92) return 'critical';
+  if (used > budget * 0.62 || rss > 0.8) return 'high';
   return 'ok';
 }

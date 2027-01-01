@@ -220,6 +220,47 @@ export function approvalPreview(name, a, label) {
   return safeTerminal(cap(text, 3000));
 }
 
+// Returns a refusal result, or null when the call may run.
+async function authorize(name, a, label, availableNames, agent, signal) {
+  if (!availableNames.has(name)) return { ok: false, text: `Permission denied: ${name} is not available to the ${agent} agent` };
+  // "Always" for webfetch covers one host, not the whole web.
+  let scope = name;
+  if (name === 'webfetch') { try { scope += ':' + new URL(a.url).host; } catch { scope += ':' + a.url; } }
+  const grant = `${state.session.id}:${scope}`;
+  // A session grant only replaces the default prompt; explicit ask/deny rules still win.
+  const decision = toolPermission(name, a, state.grants.has(grant) ? 'auto' : cfg.permission);
+  if (decision === 'deny') return { ok: false, text: `Permission denied by policy for ${name}` };
+  if (decision !== 'ask') return null;
+  if (!state.rl) return { ok: false, text: 'Permission requires interactive approval; configure an allow rule or run interactively' };
+  const preview = approvalPreview(name, a, label);
+  // Bypasses quiet mode: a subagent's prompt needs its context too.
+  if (preview) preview.split('\n').forEach(l => process.stdout.write(`   ${l}\n`));
+  const typed = (await ask(` ${amber('allow')} ${amber(name)} ${dim('[Y/n/a=always]')} `, signal)).trim();
+  const ans = typed.toLowerCase();
+  if (ans === 'a' || ans === 'always') state.grants.add(grant);
+  else if (ans === 'n' || ans === 'no') return { ok: false, text: 'User denied permission' };
+  else if (ans && ans !== 'y' && ans !== 'yes') return { ok: false, text: `User denied permission and said: ${typed}` };
+  return null;
+}
+
+function showResult(name, label, r) {
+  const refIdx = recordToolOutput(name, label, r.ok, r.text, r.diff);
+  const lines = safeTerminal(String(r.text || '').slice(0, 30000)).split('\n').filter(l => l.trim());
+  const w = Math.max(10, cols() - 6);
+  for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}\n`);
+  if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines · /out ${refIdx}`)}\n`);
+  if (r.diff) {
+    const d = r.diff;
+    if (d.isNew) out(`   ${green('+' + d.add.length + ' lines')}\n`);
+    else {
+      d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + safeTerminal(l).slice(0, w - 8))}\n`));
+      if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed · /out ' + refIdx)}\n`);
+      d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + safeTerminal(l).slice(0, w - 8))}\n`));
+      if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added · /out ' + refIdx)}\n`);
+    }
+  }
+}
+
 export async function runTurn(signal) {
   const t0 = Date.now(); const mdSt = { fence: false };
   for (let step = 0; step < 40; step++) {
@@ -305,28 +346,9 @@ export async function runTurn(signal) {
       const parsed = parseToolArgs(c.args), a = parsed || {};
       const label = safeTerminal(toolLabel(c.name, a)).replace(/\s+/g, ' ').slice(0, Math.max(10, cols() - c.name.length - 6));
       out(` ${dim('▸')} ${amber(safeTerminal(c.name))} ${dim(label)}\n`);
-      let r;
-      const grant = `${state.session.id}:${c.name}`;
-      if (!parsed) r = { ok: false, text: 'Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)' };
-      else if (!availableNames.has(c.name)) r = { ok: false, text: `Permission denied: ${c.name} is not available to the ${agent} agent` };
-      else {
-        // A session grant only replaces the default prompt; explicit ask/deny rules still win.
-        const decision = toolPermission(c.name, a, state.grants.has(grant) ? 'auto' : cfg.permission);
-        if (decision === 'deny') r = { ok: false, text: `Permission denied by policy for ${c.name}` };
-        else if (decision === 'ask') {
-          if (!state.rl) r = { ok: false, text: 'Permission requires interactive approval; configure an allow rule or run interactively' };
-          else {
-            const preview = approvalPreview(c.name, a, label);
-            // Bypasses quiet mode: a subagent's prompt needs its context too.
-            if (preview) preview.split('\n').forEach(l => process.stdout.write(`   ${l}\n`));
-            const typed = (await ask(` ${amber('allow')} ${amber(c.name)} ${dim('[Y/n/a=always]')} `, signal)).trim();
-            const ans = typed.toLowerCase();
-            if (ans === 'a' || ans === 'always') state.grants.add(grant);
-            else if (ans === 'n' || ans === 'no') r = { ok: false, text: 'User denied permission' };
-            else if (ans && ans !== 'y' && ans !== 'yes') r = { ok: false, text: `User denied permission and said: ${typed}` };
-          }
-        }
-      }
+      let r = parsed
+        ? await authorize(c.name, a, label, availableNames, agent, signal)
+        : { ok: false, text: 'Error: arguments were not a valid JSON object (output may have been cut off; try a smaller write)' };
       if (!r) {
         spinStart('running');
         try {
@@ -336,21 +358,7 @@ export async function runTurn(signal) {
         } finally { spinStop(); }
         if (!r || typeof r !== 'object') r = { ok: false, text: 'Error: tool returned no result' };
       }
-      const refIdx = recordToolOutput(c.name, label, r.ok, r.text, r.diff);
-      const lines = safeTerminal(String(r.text || '').slice(0, 30000)).split('\n').filter(l => l.trim());
-      const w = Math.max(10, cols() - 6);
-      for (const l of lines.slice(0, 4)) out(`   ${r.ok ? dim(l.slice(0, w)) : red(l.slice(0, w))}\n`);
-      if (lines.length > 4) out(`   ${dim(`... +${lines.length - 4} lines · /out ${refIdx}`)}\n`);
-      if (r.diff) {
-        const d = r.diff;
-        if (d.isNew) out(`   ${green('+' + d.add.length + ' lines')}\n`);
-        else {
-          d.del.slice(0, 8).forEach((l, i) => out(`   ${red(String(d.at + i).padStart(4) + ' - ' + safeTerminal(l).slice(0, w - 8))}\n`));
-          if (d.del.length > 8) out(`   ${dim('... +' + (d.del.length - 8) + ' removed · /out ' + refIdx)}\n`);
-          d.add.slice(0, 8).forEach((l, i) => out(`   ${green(String(d.at + i).padStart(4) + ' + ' + safeTerminal(l).slice(0, w - 8))}\n`));
-          if (d.add.length > 8) out(`   ${dim('... +' + (d.add.length - 8) + ' added · /out ' + refIdx)}\n`);
-        }
-      }
+      showResult(c.name, label, r);
       msgs.push({ role: 'tool', tool_call_id: id, content: boundText(r.text || '(no output)', LIMITS.MAX_MSG_CHARS) });
       trimSession();
     }

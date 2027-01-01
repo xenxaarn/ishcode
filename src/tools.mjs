@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import http from 'node:http';
 import https from 'node:https';
 import { spawn } from 'node:child_process';
 import { cfg, HOME, VERSION } from './config.mjs';
-import { toolPermission } from './permissions.mjs';
+import { toolPermission, isSecretPath } from './permissions.mjs';
 import { wire } from './http.mjs';
 import { LIMITS, boundText } from './memory.mjs';
 
@@ -199,7 +200,16 @@ function readLines(raw, off, lim, maxChars = 30000) {
   return { text, total, end: off - 1 + emitted, readEnd };
 }
 
+// A model-written regex can backtrack forever; vm's timeout can interrupt it.
+const matchScript = new vm.Script('out = []; for (let i = 0; i < lines.length && out.length < max; i++) if (re.test(lines[i])) out.push(i);');
+function matchLines(re, lines, max, ms) {
+  const box = { re, lines, max, out: [] };
+  matchScript.runInNewContext(box, { timeout: ms });
+  return box.out;
+}
+
 function searchFiles(files, { relFor, re, signal }) {
+  let budget = 5000;
   const hits = [];
   let chars = 0;
   for (const f of files) {
@@ -209,12 +219,15 @@ function searchFiles(files, { relFor, re, signal }) {
     if (isBinary(raw)) continue;
     const lines = raw.toString('utf8').split('\n');
     const rel = relFor(f);
-    for (let i = 0; i < lines.length; i++) {
-      if (re.test(lines[i])) {
-        const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
-        hits.push(hit); chars += hit.length;
-        if (hits.length >= 200 || chars >= 60000) break;
-      }
+    let found;
+    const t0 = Date.now();
+    try { found = matchLines(re, lines, 200 - hits.length, Math.max(1, budget)); }
+    catch { hits.push('[search timed out; use a simpler pattern or a narrower path]'); break; }
+    budget -= Date.now() - t0;
+    for (const i of found) {
+      const hit = `${rel}:${i + 1}:${lines[i].slice(0, 500)}`;
+      hits.push(hit); chars += hit.length;
+      if (chars >= 60000) break;
     }
   }
   if (hits.length >= 200) hits.push('[stopped at 200 matches; narrow the pattern or path]');
@@ -241,11 +254,46 @@ function pureGrep(pattern, targetPath, include, signal) {
   }
   // Read rules apply to search too, or grep would print what `read` refuses.
   const rules = Array.isArray(cfg.permissionRules) && cfg.permissionRules.length;
-  const readable = rules ? files.filter(f => toolPermission('read', { path: f }) === 'allow') : files;
+  const readable = files.filter(f => rules ? toolPermission('read', { path: f }) === 'allow' : !isSecretPath(f));
   let text = searchFiles(readable, { relFor: f => st.isFile() ? (targetPath || f) : path.relative(base, f), re, signal });
   if (readable.length < files.length) text += `\n[${files.length - readable.length} file(s) skipped by read rules]`;
   if (!st.isFile() && files.length >= 2000) text += '\n[only the first 2000 files were searched]';
   return text;
+}
+
+// Read a line range from a file of any size without loading it whole.
+function readRange(f, off, lim, maxChars = 30000) {
+  const fd = fs.openSync(f, 'r');
+  try {
+    const buf = Buffer.alloc(65536);
+    let pos = 0, line = 1, emitted = 0, text = '', parts = [], len = 0, n;
+    const flush = () => {
+      const row = String(line).padStart(5) + '\t' + Buffer.concat(parts).toString('utf8');
+      if (text.length + row.length >= maxChars) return false;
+      text += (text ? '\n' : '') + row; emitted++; parts = []; len = 0;
+      return true;
+    };
+    const keep = (a, b) => {
+      if (line < off || len >= maxChars) return;
+      const piece = Buffer.from(buf.slice(a, Math.min(b, a + maxChars - len)));
+      parts.push(piece); len += piece.length;
+    };
+    let full = false;
+    while (!full && emitted < lim && (n = fs.readSync(fd, buf, 0, buf.length, pos)) > 0) {
+      if (pos === 0 && isBinary(buf.subarray(0, n))) return null;
+      pos += n;
+      let start = 0;
+      for (let i = 0; i < n && emitted < lim; i++) {
+        if (buf[i] !== 10) continue;
+        keep(start, i); start = i + 1;
+        if (line >= off && !flush()) { full = true; break; }
+        line++;
+      }
+      if (!full && emitted < lim) keep(start, n);
+    }
+    if (!full && emitted < lim && len) flush();
+    return { text, end: off - 1 + emitted };
+  } finally { fs.closeSync(fd); }
 }
 
 function fetchText(url, depth = 0, signal = null) {
@@ -265,7 +313,10 @@ function fetchText(url, depth = 0, signal = null) {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 4) {
         res.resume();
         cleanup();
-        resolve(fetchText(new URL(res.headers.location, u).href, depth + 1, signal));
+        const next = new URL(res.headers.location, u);
+        // Approval covers one host; another host needs its own request.
+        if (next.hostname !== u.hostname) { resolve({ status: res.statusCode, body: `Redirects to another host: ${next.href}` }); return; }
+        resolve(fetchText(next.href, depth + 1, signal));
         return;
       }
       let b = '', truncated = false; res.setEncoding('utf8');
@@ -304,11 +355,15 @@ export async function execTool(name, a, signal) {
           const d = listDir(f);
           return { ok: true, text: cap(d.names.join('\n'), 30000) + (d.truncated ? '\n[only the first 500 entries were listed]' : '') };
         }
-        if (st.size > 2e6) return { ok: false, text: 'Error: file exceeds 2 MB; use a smaller range or shell tools' };
-        const raw = fs.readFileSync(f);
-        if (isBinary(raw)) return { ok: false, text: 'Error: refusing to display a binary file' };
         const off = Math.max(1, Math.floor(Number(a.offset) || 1));
         const lim = Math.min(5000, Math.max(1, Math.floor(Number(a.limit) || 2000)));
+        if (st.size > 2e6) {
+          const big = readRange(f, off, lim);
+          if (!big) return { ok: false, text: 'Error: refusing to display a binary file' };
+          return { ok: true, text: `${big.text}\n[large file: showed lines ${off}-${big.end}; use offset ${big.end + 1} for more]` };
+        }
+        const raw = fs.readFileSync(f);
+        if (isBinary(raw)) return { ok: false, text: 'Error: refusing to display a binary file' };
         const r = readLines(raw, off, lim);
         const more = r.end < r.total ? `\n[lines ${off}-${r.end} of ${r.total}; use offset ${r.end + 1} for more]` : '';
         return { ok: true, text: r.text + more };

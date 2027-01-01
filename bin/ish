@@ -1,0 +1,23 @@
+#!/bin/sh
+# Launcher so `ish code ...` starts ishcode from any directory.
+# `ish code` runs the ishcode bundle with extra args forwarded
+# (e.g. `ish code --help`, `ish code "fix the bug"`).
+# Symlinked as `ishcode`, it forwards args directly.
+# Works from any cwd; installs to /usr/local/bin/ish (see `npm run link`).
+ISHCODE_BUNDLE="${ISHCODE_BUNDLE:-/root/ishcode-src/dist/ishcode.mjs}"
+run() {
+  if [ ! -f "$ISHCODE_BUNDLE" ]; then
+    echo "ish: bundle not found at $ISHCODE_BUNDLE (run: npm run build)" >&2
+    exit 1
+  fi
+  exec node "$ISHCODE_BUNDLE" "$@"
+}
+case "$(basename "$0")" in
+  ishcode) run "$@" ;;
+esac
+if [ "$1" = "code" ]; then
+  shift
+  run "$@"
+fi
+echo "usage: ish code [ishcode args...]" >&2
+exit 1
